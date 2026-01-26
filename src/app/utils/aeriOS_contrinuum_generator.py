@@ -1,11 +1,11 @@
 """
-    Class that transforms TOSCA to aeriOS JSON entities.
+    Class that transforms TOSCA to aerOS JSON entities.
 """
 import re
 import uuid
 from typing import List, Dict, Tuple, Optional
 from app.app_models import tosca_models
-import app.app_models.aeriOS_continuum as aeriOS_c
+import app.app_models.aeros_continuum as aeros_c
 import app.utils.continuum_utils as c_utils
 from app.utils.log import get_app_logger
 
@@ -20,9 +20,53 @@ def extract_number(text):
     return None
 
 
-class aeriOSContinuumEnitiesGenerator:
+def adapt_service_component_name_to_k8s(raw: str) -> str:
     """
-        Class genrates aeriOS NGSILD entities from TOSCA
+    Adapt a service component name to be compatible with Kubernetes naming conventions.
+    Needed because aerOS service component names may contain characters not allowed in 
+        Kubernetes resource names.
+    Essential for LLO later in the deployment process.
+    :param raw: The raw service component name
+    :return: A valid Kubernetes resource name
+    """
+    return k8s_name(raw)
+
+
+def k8s_name(raw: str) -> str:
+    '''
+    Convert a raw string into a valid Kubernetes object name
+    following RFC 1123 DNS label rules.
+    :param raw: The raw string to convert
+    :type raw: str
+    :return: A valid Kubernetes object name
+    :rtype: str
+    '''
+    # Lowercase
+    name = raw.lower()
+
+    # Replace invalid characters with "-"
+    # Allowed: lowercase letters, digits, and hyphen
+    name = re.sub(r"[^a-z0-9-]", "-", name)
+
+    # Collapse multiple "-" into one
+    name = re.sub(r"-+", "-", name)
+
+    # Strip non-alphanumeric characters from start and end
+    name = re.sub(r"^[^a-z0-9]+", "", name)
+    name = re.sub(r"[^a-z0-9]+$", "", name)
+
+    # Enforce Kubernetes DNS label max length (63 chars)
+    name = name[:63]
+
+    # Ensure it still ends with an alphanumeric character after truncation
+    name = re.sub(r"[^a-z0-9]+$", "", name)
+
+    return name
+
+
+class AerOSContinuumEnitiesGenerator:
+    """
+        Class genrates aerOS NGSILD entities from TOSCA
         FIXME: Needs beeter TOSCA typing and checks
     """
 
@@ -39,7 +83,7 @@ class aeriOSContinuumEnitiesGenerator:
             Get service component container environment variables
         '''
         # FIXME : tooo many conventions, needs stronger typing
-        # aeriOS tosca interfaces has Standard, create,
+        # aerOS tosca interfaces has Standard, create,
         #   implementation with ref to artifact, inputs and then envVars
         scomponent_env_vars = []
         for env_var in env_vars:
@@ -53,7 +97,7 @@ class aeriOSContinuumEnitiesGenerator:
             Get service component container cli arguments
         '''
         # FIXME : tooo many conventions, needs stronger typing
-        # aeriOS tosca interfaces has Standard, create,
+        # aerOS tosca interfaces has Standard, create,
         #   implementation with ref to artifact, inputs and then cliArgs
         scomponent_cli_args = []
         for cli_arg in cli_args:
@@ -113,11 +157,11 @@ class aeriOSContinuumEnitiesGenerator:
                         port_id = f"urn:ngsi-ld:NetworkPort:{uid}"
                         port_type = "NetworkPort"
                         port_number = port_properties.properties.source
-                        # FIXME aeriOS continuum has it as string, tosca sends list[str].
+                        # FIXME aerOS continuum has it as string, tosca sends list[str].
                         #       So we assume one protocol per port.
                         protocol = port_properties.properties.protocol[0]
                         ports_id_list.append(port_id)
-                        network_port = aeriOS_c.NetworkPort(
+                        network_port = aeros_c.NetworkPort(
                             id=port_id,
                             type=port_type,
                             portNumber=port_number,
@@ -144,7 +188,7 @@ class aeriOSContinuumEnitiesGenerator:
         ie_requirment_id = f'{scomponent_id}:InfrastructureElementRequirements'
         ie_requirment = "ngsi-ld:null"
         if selected_ie_list:
-            ie_requirment = aeriOS_c.InfrastructureElementRequirements(
+            ie_requirment = aeros_c.InfrastructureElementRequirements(
                 id=ie_requirment_id,
                 type="InfrastructureElementRequirements",
                 infrastructureElement=selected_ie_list
@@ -172,7 +216,7 @@ class aeriOSContinuumEnitiesGenerator:
                         # FIXME: parse this too
                         # area = ie_requirements.area
                         area = {"type": "Polygon", "coordinates": [[[]]]}
-                        ie_requirment = aeriOS_c.InfrastructureElementRequirements(
+                        ie_requirment = aeros_c.InfrastructureElementRequirements(
                             id=ie_requirment_id,
                             type="InfrastructureElementRequirements",
                             infrastructureElement=selected_ie_id,
@@ -226,7 +270,7 @@ class aeriOSContinuumEnitiesGenerator:
 
     def create_service_components(self):
         """
-            Create aeriOS representation for each Service Component
+            Create aerOS representation for each Service Component
         """
         scomponent_specs: tosca_models.NodeTemplate
         for scomponent_name, scomponent_specs in self.tosca_obj.node_templates.items(
@@ -234,9 +278,9 @@ class aeriOSContinuumEnitiesGenerator:
             if scomponent_specs.type == "tosca.nodes.Container.Application":
                 # uid = uuid.uuid4().hex[:8]
                 # scomponent_id = self.service_id + f':Component:{uid}'
-                scomponent_id = self.service_id + f':Component:{scomponent_name}'
+                scomponent_id = self.service_id + f':Component:{adapt_service_component_name_to_k8s(scomponent_name)}'
                 scomponent_type = "ServiceComponent"
-                service_component_status = aeriOS_c.ServiceComponentStatusEnum.STARTING
+                service_component_status = aeros_c.ServiceComponentStatusEnum.STARTING
                 container_image, repo_username, repo_password, is_private = self.get_container_image_and_credentials(
                     scomponent_specs.artifacts)
                 custom_requirments = self.get_custom_requrierement(
@@ -259,7 +303,7 @@ class aeriOSContinuumEnitiesGenerator:
                         env_vars = self.get_scomponent_env_vars(
                             value['create']['inputs']['envVars'])
 
-                scomponent = aeriOS_c.ServiceComponent(
+                scomponent = aeros_c.ServiceComponent(
                     id=scomponent_id,
                     type=scomponent_type,
                     service=self.service_id,
@@ -277,17 +321,17 @@ class aeriOSContinuumEnitiesGenerator:
                     repoPassword=repo_password)
                 self.ngsi_ld_entities.append(scomponent)
 
-    def create_aeriOS_service_entity(self):
+    def create_aeros_service_entity(self):
         """
-            Create ngsi-ld entites representing aeriOS continuum objects
+            Create ngsi-ld entites representing aerOS continuum objects
         """
-        service = aeriOS_c.Service(
+        service = aeros_c.Service(
             id=self.service_id,
             type="Service",
-            name=f'aeriOS_service_{self.service_id}',
+            name=f'aeros_service_{self.service_id}',
             description=self.tosca_obj.description,
             domainHandler=self.host_domain,
-            actionType=aeriOS_c.ServiceActionTypeEnum.DEPLOYING,
+            actionType=aeros_c.ServiceActionTypeEnum.DEPLOYING,
             hasOverlay=self.tosca_obj.serviceOverlay)
         self.ngsi_ld_entities.append(service)
 
@@ -296,7 +340,7 @@ class aeriOSContinuumEnitiesGenerator:
             Ruuner for ll the job
         """
         try:
-            self.create_aeriOS_service_entity()
+            self.create_aeros_service_entity()
             self.create_service_components()
             return self.ngsi_ld_entities
         except (KeyError, TypeError, AttributeError) as e:
