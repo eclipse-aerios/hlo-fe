@@ -7,7 +7,7 @@ node_templates:
     artifacts:
       application_image:
         file: nginx
-        repository: registry.gitlab.aeriOS-project.eu
+        repository: registry.gitlab.aeros-project.eu
         type: tosca.artifacts.Deployment.Image.Container.Docker
     interfaces:
       Standard:
@@ -52,7 +52,7 @@ node_templates:
     artifacts:
       application_image:
         file: nginx
-        repository: registry.gitlab.aeriOS-project.eu
+        repository: registry.gitlab.aeros-project.eu
         type: tosca.artifacts.Deployment.Image.Container.Docker
     interfaces:
       Standard:

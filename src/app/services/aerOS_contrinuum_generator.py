@@ -6,7 +6,7 @@ import uuid
 from typing import List, Dict, Tuple, Optional
 from app.app_models import tosca_models
 import app.app_models.aeros_continuum as aeros_c
-import app.utils.continuum_utils as c_utils
+import app.services.continuum as c_utils
 from app.utils.log import get_app_logger
 
 
@@ -62,6 +62,27 @@ def k8s_name(raw: str) -> str:
     name = re.sub(r"[^a-z0-9]+$", "", name)
 
     return name
+
+
+ALLOWED_PROTOCOLS = {"TCP", "UDP", "SCTP"}
+DEFAULT_PROTOCOL = "TCP"
+
+
+def normalize_port_protocol(raw: str | None) -> str:
+    '''
+    Docstring for normalize_port_protocol
+    
+    :param raw: Protocol string to normalize (e.g., "tcp", "UDP", "sctp")
+    :type raw: str | None
+    :return: Normalized protocol string in uppercase if valid, otherwise default protocol
+    :rtype: str
+    '''
+    p = (raw or "").strip().upper()
+    if p in ALLOWED_PROTOCOLS:
+        return p
+    # if p:  # non-empty but invalid
+    # logger.warning("Unknown port protocol '%s'; defaulting to %s", p, DEFAULT_PROTOCOL)
+    return DEFAULT_PROTOCOL
 
 
 class AerOSContinuumEnitiesGenerator:
@@ -126,7 +147,7 @@ class AerOSContinuumEnitiesGenerator:
                 repo = item.repository
 
             # Pull explicitly defined values
-            is_private = getattr(item, 'isPrivate', None)
+            is_private = getattr(item, 'is_private', None)
             if is_private:
                 username = getattr(item, 'username', None)
                 password = getattr(item, 'password', None)
@@ -159,7 +180,9 @@ class AerOSContinuumEnitiesGenerator:
                         port_number = port_properties.properties.source
                         # FIXME aerOS continuum has it as string, tosca sends list[str].
                         #       So we assume one protocol per port.
-                        protocol = port_properties.properties.protocol[0]
+                        raw_protocol = port_properties.properties.protocol[
+                            0] if port_properties.properties.protocol else None
+                        protocol = normalize_port_protocol(raw_protocol)
                         ports_id_list.append(port_id)
                         network_port = aeros_c.NetworkPort(
                             id=port_id,
@@ -345,8 +368,7 @@ class AerOSContinuumEnitiesGenerator:
             return self.ngsi_ld_entities
         except (KeyError, TypeError, AttributeError) as e:
             error_msg = f"Failed to create continuum entities. Error: {e.__class__.__name__}"
-            self.logger.exception("Failed to create contimuum entities, %s",
-                                  error_msg)
+            self.logger.exception(" %s", error_msg)
             return None
 
     # print("###################################################")

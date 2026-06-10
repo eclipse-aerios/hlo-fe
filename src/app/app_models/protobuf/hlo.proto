@@ -30,9 +30,17 @@ message InfrastructureElement {
     string container_technology = 12;
 }
 
+enum PortProtocol {
+  PORT_PROTOCOL_UNSPECIFIED = 0;
+  TCP = 1;
+  UDP = 2;
+  SCTP = 3;
+}
+
 message Port {
-    int32 number = 1;
-}    
+  int32 number = 1;
+  PortProtocol protocol = 2;
+}
 
 message ServiceComponent {
     string id = 1;

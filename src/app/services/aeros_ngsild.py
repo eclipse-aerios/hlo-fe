@@ -2,49 +2,47 @@
     Module for conformance with NGSI-LD data model and API
 """
 from typing import List, Dict
-import app.app_models.aeriOS_continuum as aeriOS_c
+import app.app_models.aeros_continuum as aeros_c
 from app.api_clients.cb_client import CBClient
+from app.config import DEV
 from app.utils.log import get_app_logger
-from app.utils import continuum_utils
 
 
-class aeriOSNgsild:
+class AerosNgsild:
     """"
-        Class to ensure we conform to aeriOS continuum NGSI-LD model
-        Class to POST to Orion-CB aeriOS ngsi-ld entities
+        Class to ensure we conform to aerOS continuum NGSI-LD model
+        Class to POST to Orion-CB aerOS ngsi-ld entities
     """
 
-    def __init__(self, aeriOS_json: List[Dict]):
+    def __init__(self, aeros_json: List[Dict]):
         self.logger = get_app_logger()
+        if DEV:
+            self.logger.info('Initializing AerosNgsild with json: %s',
+                             aeros_json)
         self.cb_client = CBClient()
         self.success = True
-        self.aeriOS_json = aeriOS_json
+        self.aeros_json = aeros_json
 
     def run(self):
         """
             Class executor
         """
-        for item in self.aeriOS_json:
-            if isinstance(item, aeriOS_c.Service):
+        for item in self.aeros_json:
+            if isinstance(item, aeros_c.Service):
                 r = self.create_service_entity(item)
-                # FIXME : make a more genral approach
-                # Response 409 means service is already registered in the continuum (probably in Finished state)
-                # So we restart it, which means:
-                #  a) set service components to Starting state and b) service action type to Seploying
+                # It is almost impossible to have a conflict on service creation,
+                # as we checked in endpoint but if it happens return False to stop the process.
                 if r == 409:
-                    continuum_utils.reset_service_component_starting(
-                        entity_id=item.id)
-                    continuum_utils.reset_service_deploying(entity_id=item.id)
-                    return True
-            if isinstance(item, aeriOS_c.ServiceComponent):
+                    return False
+            if isinstance(item, aeros_c.ServiceComponent):
                 self.create_service_component_entity(item)
-            if isinstance(item, aeriOS_c.InfrastructureElementRequirements):
+            if isinstance(item, aeros_c.InfrastructureElementRequirements):
                 self.create_ie_requirements_entity(item)
-            if isinstance(item, aeriOS_c.NetworkPort):
+            if isinstance(item, aeros_c.NetworkPort):
                 self.create_network_port_entity(item)
         return self.success
 
-    def create_service_entity(self, item: aeriOS_c.Service):
+    def create_service_entity(self, item: aeros_c.Service):
         """
             Create Service NGSI-LD entity
         """
@@ -76,11 +74,10 @@ class aeriOSNgsild:
         r = self.cb_client.create_entity(create_object=json_ld_service)
         if r == 201:
             succeeded = True
-            self.logger.info('Created entity with id: %s, entity: %s:',
-                             item.id, json_ld_service)
+            if DEV:
+                self.logger.info('Created entity with id: %s, entity: %s:',
+                                 item.id, json_ld_service)
         elif r == 409:
-            #FIXME: Service exists check status of service components and decide what to do
-            # For now just STOP process
             self.logger.info('Service Entity with id: %s, exists. Entity: %s:',
                              item.id, json_ld_service)
             return 409
@@ -90,7 +87,7 @@ class aeriOSNgsild:
                 json_ld_service)
         self.success &= succeeded
 
-    def create_service_component_entity(self, item: aeriOS_c.ServiceComponent):
+    def create_service_component_entity(self, item: aeros_c.ServiceComponent):
         """
             Create Service Component NGSI-LD entity
         """
@@ -128,7 +125,7 @@ class aeriOSNgsild:
         self.success &= succeeded
 
     def create_ie_requirements_entity(
-            self, item: aeriOS_c.InfrastructureElementRequirements):
+            self, item: aeros_c.InfrastructureElementRequirements):
         """
             Create Service IE Requirments NGSI-LD entity
         """
@@ -150,14 +147,16 @@ class aeriOSNgsild:
         r = self.cb_client.create_entity(create_object=json_ld_ie_requirments)
         if r == 201:
             succeeded = True
-            self.logger.info('Created entity with id: %s, entity: %s:',
-                             item.id, json_ld_ie_requirments)
+            if DEV:
+                self.logger.info('Created entity with id: %s, entity: %s:',
+                                 item.id, json_ld_ie_requirments)
         else:
-            self.logger.info('Failed to Creat entity with id: %s, entity: %s:',
-                             item.id, json_ld_ie_requirments)
+            self.logger.info(
+                'Failed to Create entity with id: %s, entity: %s:', item.id,
+                json_ld_ie_requirments)
         self.success &= succeeded
 
-    def create_network_port_entity(self, item: aeriOS_c.NetworkPort):
+    def create_network_port_entity(self, item: aeros_c.NetworkPort):
         """
             Create Service Nertwork Port NGSI-LD entity
         """
@@ -177,9 +176,11 @@ class aeriOSNgsild:
         r = self.cb_client.create_entity(create_object=json_ld_network_port)
         if r == 201:
             succeeded = True
-            self.logger.info('Created entity with id: %s, entity: %s:',
-                             item.id, json_ld_network_port)
+            if DEV:
+                self.logger.info('Created entity with id: %s, entity: %s:',
+                                 item.id, json_ld_network_port)
         else:
-            self.logger.info('Created entity with id: %s, entity: %s:',
-                             item.id, json_ld_network_port)
+            self.logger.info(
+                'Failed to create entity with id: %s, entity: %s:', item.id,
+                json_ld_network_port)
         self.success &= succeeded

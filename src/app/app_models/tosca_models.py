@@ -2,59 +2,70 @@
 Pydantic models for validating input data and return objects
 The ultimate task is to validate TOSCA yaml request payload for POST and PUT endpoints.
 So we can know that incoming payload conforms to what is expected as an IoT deployment request
-and we can map it to aeriOS  knwoledge graph.
+and we can map it to aerOS  knwoledge graph.
 
-aeriOS TOSCA example:
-    tosca_definitions_version: tosca_simple_yaml_1_3
-    description:  TOSCA simple container application with ports and hosts requirements
-
-    node_templates:
-    simple_application:
-        type: tosca.nodes.Container.Application
-        requirements:
-        - host:
-            node_filter:
-                capabilities:
-                - host:
-                    properties:
-                        cpu_usage: { greater_or_equal: 0.3 }
-                        cpu_arch: { equal: x86_64 }  #data model supports : x86_64, arm64, arm32 
-                        mem_size: { greater_or_equal: 2000 MB } #MB used in the data model
-                        realtime: { equal: true }
-                        area:
-                        coordinates:
-                            - [-0.3411743020092746, 39.48103451588121]
-                            - [-0.3411743020092746, 39.4103451588121]
-                            - [-0.3411743020092746, 39.48103451588121]
-                            - [-0.3411743020092746, 39.48103451588121]
-
-        - network:
-            properties:
-                ports:
-                exposedport1:
-                    properties:
-                    protocol: [udp]
-                    source: 1625
-                exposedport2:
-                    properties:
-                    protocol: [udp, tcp]
-                    source: 35
-        artifacts:
-        application_image:
-            file: busybox
-            type: tosca.artifacts.Deployment.Image.Container.Docker
-            repository: docker_hub
-
-        interfaces:
-        Standard:
-            create:
-            implementation: application_image
-            inputs:
-                cliArgs:
-                - RTperiodicity: 123
-                - RTdeadline: 23
-                envVars:
-                - Var1: 22
+aerOS TOSCA example:
+tosca_definitions_version: tosca_simple_yaml_1_3
+description: TOSCA for app test
+serviceOverlay: false
+node_templates:
+  web-gui:
+    type: tosca.nodes.Container.Application
+    requirements:
+    - network:
+        properties:
+          ports:
+            webgui:
+              properties:
+                protocol:
+                - tcp
+                source: 8000
+          exposePorts: true
+    - host:
+        node_filter:
+          capabilities:
+          - host:
+              properties:
+                cpu_usage:
+                  less_or_equal: 0.4
+                cpu_arch:
+                  equal: x64
+                mem_size:
+                  greater_or_equal: '1024'
+                realtime:
+                  equal: false
+                energy_efficiency:
+                  greater_or_equal: '0'
+                green:
+                  greater_or_equal: '0'
+                domain_id:
+                  equal: urn:ngsi-ld:Domain:ncsrd01
+    artifacts:
+      application_image:
+        file: image_container:latest
+        type: tosca.artifacts.Deployment.Image.Container.Docker
+        repository: ghcr.io/some_user
+        is_private: true
+        username: some_user
+        password: ghp_some_password
+    interfaces:
+      Standard:
+        create:
+          implementation: application_image
+          inputs:
+            cliArgs: []
+            envVars:
+            - NODE_ENV: production
+            - SERVER_PORT: '8000'
+            - MQTT_USERNAME: admin
+            - MQTT_PASSWORD: some_password
+            - MQTT_LINK: mqtt://mqtt:1883
+            - DB_LINK: http://influxdb:8086
+            - DB_USERNAME: db_user
+            - DB_PASSWORD: projectPassword
+            - DB_DATABASE: testing
+            - GRAFANA_LINK: http://172.25.18.61:32300
+    isJob: false
 '''
 
 from enum import Enum
@@ -234,7 +245,7 @@ class ArtifactModel(BaseModel):
     file: str
     type: str
     repository: str
-    isPrivate: Optional[bool] = False
+    is_private: Optional[bool] = False
     username: Optional[str] = None
     password: Optional[str] = None
 
@@ -287,15 +298,15 @@ def validate_tosca(tosca_yaml) -> TOSCA:
 
 
 TOSCA_YAML_EXAMPLE = """
-aeriOS TOSCA example:
+aerOS TOSCA example:
 description: A test service for testing TOSCA generation
 node_templates:
   auto-component:
     isJob: False
     artifacts:
       application_image:
-        file: aeriOS-public/common-deployments/nginx:latest
-        repository: registry.gitlab.aeriOS-project.eu
+        file: aeros-public/common-deployments/nginx:latest
+        repository: registry.gitlab.aeros-project.eu
         type: tosca.artifacts.Deployment.Image.Container.Docker
     interfaces:
       Standard:

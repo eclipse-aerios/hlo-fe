@@ -6,7 +6,7 @@ import os
 # Set DEV to False when building production container images
 DEV = False
 if DEV:
-    # CB_URL = 'https://ncsrd-mvp-domain.aeriOS-project.eu'
+    # CB_URL = 'https://ncsrd-mvp-domain.aeros-project.eu'
     # CB_PORT = '443'
     # URL_VERSION = ''
     CB_URL = 'http://10.220.2.101'  # <=== node IP for node port

@@ -2,7 +2,7 @@
 Docstring
 '''
 from fastapi import FastAPI
-from app.routers import router
+from app.api.routers import router
 
 # FastAPI object customization
 FASTAPI_TITLE = "hlo-fe-engine"
