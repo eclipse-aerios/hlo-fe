@@ -1,0 +1,62 @@
+tosca_definitions_version: tosca_simple_yaml_1_3
+description: Mixed Helm and image deployment (SAFE-6G chart conventions)
+serviceOverlay: false
+node_templates:
+  Web_Chart:
+    type: tosca.nodes.Container.Application
+    artifacts:
+      application_image:
+        file: nginx:18.2.4
+        repository: https://charts.example.invalid/public
+        type: tosca.artifacts.Deployment.Image.Container.HelmChart
+        is_private: true
+        username: fixture-user
+        password: fixture-password
+    requirements:
+      - host:
+          node_filter:
+            properties:
+              id:
+                - urn:ngsi-ld:InfrastructureElement:k8s-first
+                - urn:ngsi-ld:InfrastructureElement:k8s-second
+    interfaces:
+      Standard:
+        create:
+          implementation: application_image
+          inputs:
+            namespace: workloads
+            timeout: 90
+            envVars:
+              - UNRELATED: ignored-by-helm
+              - VALUES: '{"fullnameOverride":"nginx-test","service":{"type":"NodePort"},"enabled":true}'
+  image-worker:
+    type: tosca.nodes.Container.Application
+    artifacts:
+      application_image:
+        file: busybox:1.36
+        repository: docker_hub
+        type: tosca.artifacts.Deployment.Image.Container.Docker
+    requirements:
+      - host:
+          node_filter:
+            properties:
+              id:
+                - urn:ngsi-ld:InfrastructureElement:docker-worker
+      - network:
+          properties:
+            exposePorts: true
+            ports:
+              dns:
+                properties:
+                  protocol: [udp]
+                  source: 53
+    isJob: true
+    interfaces:
+      Standard:
+        create:
+          implementation: application_image
+          inputs:
+            cliArgs:
+              - --debug: true
+            envVars:
+              - MODE: production

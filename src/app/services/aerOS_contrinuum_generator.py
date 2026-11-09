@@ -99,7 +99,8 @@ class AerOSContinuumEnitiesGenerator:
         self.host_domain = c_utils.get_host_domain()
         self.expose_ports = False
 
-    def get_scomponent_env_vars(self, env_vars: List) -> List[Dict]:
+    def get_scomponent_env_vars(self, env_vars: List,
+                                container_type: str = "Docker") -> List[Dict]:
         '''
             Get service component container environment variables
         '''
@@ -109,7 +110,11 @@ class AerOSContinuumEnitiesGenerator:
         scomponent_env_vars = []
         for env_var in env_vars:
             for key, value in env_var.items():
-                item = {'key': str(key), 'value': str(value)}
+                if container_type == "HelmChart" and key == "VALUES":
+                    value = tosca_models.parse_helm_values(value)
+                else:
+                    value = str(value)
+                item = {'key': str(key), 'value': value}
                 scomponent_env_vars.append(item)
         return scomponent_env_vars
 
@@ -156,6 +161,154 @@ class AerOSContinuumEnitiesGenerator:
             return full_image, username, password, is_private
 
         return "", None, None, None
+
+    def get_container_resource(self, artifacts):
+        """Keep image conventions; Helm uses SAFE-6G's repository|chart:version."""
+        for artifact in artifacts.values():
+            if tosca_models.is_helm_artifact(artifact):
+                username = artifact.username if artifact.is_private else None
+                password = artifact.password if artifact.is_private else None
+                return (f"{artifact.repository}|{artifact.file}", "HelmChart",
+                        username, password, artifact.is_private)
+            break
+        image, username, password, private = self.get_container_image_and_credentials(artifacts)
+        return image, "Docker", username, password, private
+
+    @classmethod
+    def update_helm_component(cls, component_id, node, existing,
+                              persisted_requirements=None):
+        """Merge the supported TOSCA update fields without changing placement.
+
+        Unlike CREATE, omitted inputs and artifact credentials retain the stored
+        descriptor. The complete merged Helm inputs use the CREATE validators.
+        """
+        if node.type is not None and node.type != "tosca.nodes.Container.Application":
+            raise ValueError("Only container application nodes support Helm updates")
+        for field in node.model_fields_set:
+            if getattr(node, field) is None:
+                raise ValueError(f"Field deletion is not supported: {field}")
+        if node.isJob or existing.get("isJob"):
+            raise ValueError("HLO isJob is not supported for Helm workloads")
+        if node.requirements is not None:
+            cls._validate_update_requirements(component_id, node.requirements,
+                                              persisted_requirements, existing)
+
+        reference = existing.get("containerResource") or existing.get("containerImage", "")
+        repository, delimiter, chart = reference.partition("|")
+        if not delimiter or not repository or not chart:
+            raise ValueError("The stored Helm chart reference is invalid")
+        artifact_data = dict(file=chart, repository=repository,
+                             type="tosca.artifacts.Deployment.Image.Container.HelmChart",
+                             is_private=bool(existing.get("isPrivate")),
+                             username=existing.get("repoUsername"), password=existing.get("repoPassword"))
+        changes = {}
+        if node.artifacts is not None:
+            if len(node.artifacts) != 1:
+                raise ValueError("A Helm update must define exactly one artifact")
+            supplied = next(iter(node.artifacts.values())).model_dump(exclude_unset=True)
+            if not supplied:
+                raise ValueError("A Helm artifact update must contain fields")
+            if any(value is None or value == "" for value in supplied.values()):
+                raise ValueError("Artifact field deletion is not supported")
+            if existing.get("isPrivate") and supplied.get("is_private") is False:
+                raise ValueError("Removing private repository credentials is not supported")
+            # No version field was supplied when file contains only the chart.
+            # Preserve the old version instead of requesting unsupported deletion.
+            if "file" in supplied and ":" not in supplied["file"] and ":" in chart:
+                supplied["file"] += ":" + chart.partition(":")[2]
+            artifact_data.update(supplied)
+            artifact = tosca_models.ArtifactModel(**artifact_data)
+            if not tosca_models.is_helm_artifact(artifact):
+                raise ValueError("PATCH cannot convert Helm workloads to image workloads")
+            reference = f"{artifact.repository}|{artifact.file}"
+            changes.update(containerImage=reference, containerResource=reference,
+                           containerType="HelmChart")
+            for source, target in (("is_private", "isPrivate"), ("username", "repoUsername"),
+                                   ("password", "repoPassword")):
+                if source in supplied:
+                    changes[target] = supplied[source]
+
+        env_vars = [dict(entry) for entry in (existing.get("envVars") or [])]
+        merged_inputs = {}
+        for interface in (node.interfaces or {}).values():
+            if not isinstance(interface, dict) or set(interface) - {"create"}:
+                raise ValueError("Helm updates use the TOSCA create interface inputs")
+            create = interface.get("create", {})
+            if not isinstance(create, dict) or set(create) - {"implementation", "inputs"}:
+                raise ValueError("Invalid Helm create interface")
+            inputs = create.get("inputs", {})
+            if not isinstance(inputs, dict) or set(inputs) - {"envVars", "namespace", "timeout", "cliArgs"}:
+                raise ValueError("Unsupported Helm update inputs")
+            if any(value is None for value in inputs.values()):
+                raise ValueError("Field deletion is not supported")
+            if "cliArgs" in inputs:
+                if (not isinstance(inputs["cliArgs"], list)
+                        or any(not isinstance(item, dict) for item in inputs["cliArgs"])):
+                    raise ValueError("Helm CLI arguments must retain their existing value")
+                cli_args = cls.get_scomponent_cli_args(None, inputs["cliArgs"])
+                if cli_args != (existing.get("cliArgs") or []):
+                    raise ValueError("Helm CLI argument updates or deletion are not supported")
+            if "envVars" in inputs:
+                entries = inputs["envVars"]
+                if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
+                    raise ValueError("Helm envVars must be a list of mappings")
+                supplied_env = []
+                for entry in entries:
+                    for key, value in entry.items():
+                        if value is None:
+                            raise ValueError("Environment field deletion is not supported")
+                        value = tosca_models.parse_helm_values(value) if key == "VALUES" else str(value)
+                        supplied_env.append(dict(key=str(key), value=value))
+                keys = [item["key"] for item in supplied_env]
+                if len(keys) != len(set(keys)) or ("VALUES" in keys and "VALUES" in merged_inputs):
+                    raise ValueError("Duplicate Helm environment entries are not supported")
+                if "VALUES" in keys:
+                    merged_inputs["VALUES"] = True
+                if not entries:
+                    env_vars = []
+                else:
+                    env_vars = [entry for entry in env_vars if entry["key"] not in keys] + supplied_env
+                changes["envVars"] = env_vars
+            for key in ("namespace", "timeout"):
+                if key in inputs:
+                    merged_inputs[key] = inputs[key]
+                    changes[key] = str(inputs[key]) if key == "timeout" else inputs[key]
+
+        validation_inputs = {key: existing[key] for key in ("namespace", "timeout")
+                             if existing.get(key) is not None}
+        validation_inputs.update({key: value for key, value in merged_inputs.items() if key != "VALUES"})
+        validation_inputs["envVars"] = [{entry["key"]: entry["value"]} for entry in env_vars]
+        tosca_models.NodeTemplate(
+            type="tosca.nodes.Container.Application", requirements=[],
+            artifacts={"application_image": artifact_data}, isJob=False,
+            interfaces={"Standard": {"create": {"inputs": validation_inputs}}})
+        if not changes:
+            raise ValueError("The request contains no supported Helm changes")
+        changes["serviceComponentStatus"] = aeros_c.ServiceComponentStatusEnum.UPDATING
+        return changes
+
+    @classmethod
+    def _validate_update_requirements(cls, component_id, requirements, persisted, existing):
+        """Allow unchanged SAFE descriptors while rejecting placement changes."""
+        if not requirements:
+            raise ValueError("Removing infrastructure requirements is not supported")
+        generator = cls.__new__(cls)
+        generator.ngsi_ld_entities = []
+        generator.expose_ports = existing.get("exposePorts", False)
+        try:
+            generator.get_custom_requrierement(requirements, component_id)
+        except (TypeError, AttributeError, KeyError) as exc:
+            raise ValueError("Helm placement requirements must retain the existing descriptor") from exc
+        generated = next((item for item in generator.ngsi_ld_entities
+                          if isinstance(item, aeros_c.InfrastructureElementRequirements)), None)
+        if generated is None or not isinstance(persisted, dict):
+            raise ValueError("Existing infrastructure requirements could not be validated")
+        previous = aeros_c.InfrastructureElementRequirements(**persisted)
+        ignored = {"id", "type", "area"}
+        if generated.model_dump(exclude=ignored) != previous.model_dump(exclude=ignored):
+            raise ValueError("PATCH cannot change placement requirements; use service reallocation")
+        if any(item.network is not None for item in requirements):
+            raise ValueError("Helm network requirement updates are not supported")
 
     def get_network_requrierements(
             self, requirements: List[tosca_models.NetworkRequirement]) -> List:
@@ -304,7 +457,7 @@ class AerOSContinuumEnitiesGenerator:
                 scomponent_id = self.service_id + f':Component:{adapt_service_component_name_to_k8s(scomponent_name)}'
                 scomponent_type = "ServiceComponent"
                 service_component_status = aeros_c.ServiceComponentStatusEnum.STARTING
-                container_image, repo_username, repo_password, is_private = self.get_container_image_and_credentials(
+                container_image, container_type, repo_username, repo_password, is_private = self.get_container_resource(
                     scomponent_specs.artifacts)
                 custom_requirments = self.get_custom_requrierement(
                     requirements=scomponent_specs.requirements,
@@ -315,16 +468,29 @@ class AerOSContinuumEnitiesGenerator:
 
                 env_vars = []
                 cli_args = []
+                namespace = None
+                timeout = None
                 # sla = []
                 for _, value in scomponent_specs.interfaces.items():
+                    # Helm inputs are optional in the SAFE-6G contract.
+                    inputs = (value.get('create', {}).get('inputs', {})
+                              if container_type == "HelmChart" else value['create']['inputs'])
                     #     env_vars =  value['create']['inputs']['envVars']
                     #     cli_args =  value['create']['inputs']['cliArgs']
-                    if 'cliArgs' in value['create']['inputs']:
+                    if 'cliArgs' in inputs:
                         cli_args = self.get_scomponent_cli_args(
-                            value['create']['inputs']['cliArgs'])
-                    if 'envVars' in value['create']['inputs']:
-                        env_vars = self.get_scomponent_env_vars(
-                            value['create']['inputs']['envVars'])
+                            inputs['cliArgs'])
+                    if 'envVars' in inputs:
+                        parsed_env_vars = self.get_scomponent_env_vars(
+                            inputs['envVars'], container_type)
+                        if container_type == "HelmChart":
+                            env_vars.extend(parsed_env_vars)
+                        else:
+                            env_vars = parsed_env_vars
+                    if container_type == "HelmChart":
+                        namespace = inputs.get('namespace', namespace)
+                        if inputs.get('timeout') is not None:
+                            timeout = str(inputs['timeout'])
 
                 scomponent = aeros_c.ServiceComponent(
                     id=scomponent_id,
@@ -332,6 +498,10 @@ class AerOSContinuumEnitiesGenerator:
                     service=self.service_id,
                     serviceComponentStatus=service_component_status,
                     containerImage=container_image,
+                    containerResource=container_image if container_type == "HelmChart" else None,
+                    containerType=container_type,
+                    namespace=namespace,
+                    timeout=timeout,
                     networkPorts=network_ports,
                     infrastructureElementRequirements=
                     infrastructure_element_requirements,

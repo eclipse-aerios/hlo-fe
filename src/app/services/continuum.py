@@ -237,6 +237,8 @@ def set_service_components_removing(entity_id: str,
     """
     Set service components to REMOVING if they are in a deallocatable state.
 
+    UPDATING blocks both normal and forced removal before any status writes.
+
     Default behavior (force=False):
       - RUNNING (NOT_INCL.:  STARTING / OVERLOAD) -> REMOVING
       - FAILED stays FAILED (do not lie)
@@ -260,6 +262,13 @@ def set_service_components_removing(entity_id: str,
 
     if not service_components:
         return False, "No service components found"
+
+    # Check the whole snapshot before marking any component REMOVING. A forced
+    # DELETE must not cancel an update or publish an update as deletion work.
+    if any(sc.serviceComponentStatus == status.UPDATING
+           for sc in service_components):
+        raise errors.ConflictError(
+            "Service has UPDATING components; retry deletion after the update completes")
 
     blocked: List[str] = []
 
@@ -552,7 +561,7 @@ def can_deallocate_service(service_id: str,
       1) Service-level lifecycle gate via actionType
       2) Component-level operational gate via component statuses
 
-    force=True overrides most checks.
+    force=True overrides most checks, but never an in-progress update.
 
     Returns:
         (allowed: bool, reason: str)
@@ -562,6 +571,17 @@ def can_deallocate_service(service_id: str,
         action = get_service_action_type(service_id)
     except Exception:
         return False, "Failed reading service lifecycle state"
+
+    # This guard also applies to forced and otherwise idempotent DELETEs.
+    # Read component states before any deletion-state mutation or early return.
+    try:
+        components = get_service_status(service_id)
+    except Exception:
+        return False, "Failed reading service component states"
+
+    if any(c.get("serviceComponentStatus") == status.UPDATING
+           for c in components or []):
+        return False, "Service has UPDATING components; retry deletion after the update completes"
 
     # -------------------------------------------------
     # 1) Idempotency: already destroying
@@ -579,11 +599,6 @@ def can_deallocate_service(service_id: str,
     # -------------------------------------------------
     # 3) Component-level operational gate
     # -------------------------------------------------
-    try:
-        components = get_service_status(service_id)
-    except Exception:
-        return False, "Failed reading service component states"
-
     # We consider "running-like" states valid for deallocation trigger
     is_running_like = any(
         c.get("serviceComponentStatus") in (status.RUNNING, status.STARTING,

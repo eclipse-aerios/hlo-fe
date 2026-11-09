@@ -69,8 +69,10 @@ node_templates:
 '''
 
 from enum import Enum
+import json
+import re
 from typing import List, Dict, Any, Union, Optional
-from pydantic import BaseModel, Field, ValidationError  #, field_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 import yaml
 from app.utils.log import get_app_logger
 
@@ -238,6 +240,14 @@ class CustomRequirement(BaseModel):
     network: NetworkRequirement = None
 
 
+# Repository forms supported by the SAFE-6G ServiceComponentHelm CRD.
+HELM_REPOSITORY_PATTERN = re.compile(
+    r"(?:https?://[a-zA-Z0-9.-]+(?::[0-9]+)?(?:/[a-zA-Z0-9._~/\-]*)?"
+    r"|oci://[a-z0-9.-]+(?::[0-9]+)?/[a-z0-9]+(?:[._-][a-z0-9]+)*"
+    r"(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*)"
+)
+
+
 class ArtifactModel(BaseModel):
     '''
     Artifact has a useer defined id and then a dict with the following keys:
@@ -248,6 +258,42 @@ class ArtifactModel(BaseModel):
     is_private: Optional[bool] = False
     username: Optional[str] = None
     password: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_helm_artifact(self):
+        if not is_helm_artifact(self):
+            return self
+        if not HELM_REPOSITORY_PATTERN.fullmatch(self.repository):
+            raise ValueError("Helm repository must be a supported HTTP(S) or OCI URL without query or fragment")
+        chart, separator, version = self.file.partition(":")
+        if (not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", chart)
+                or "|" in self.file or any(c.isspace() for c in self.file)
+                or (separator and (not version or ":" in version))):
+            raise ValueError("Helm file must be chart or chart:version")
+        if self.is_private and (not self.username or not self.password):
+            raise ValueError("Private Helm repositories require username and password")
+        return self
+
+
+def is_helm_artifact(artifact: ArtifactModel) -> bool:
+    """Use the SAFE-6G artifact discriminator, independent of host technology."""
+    return "HelmChart" in artifact.type
+
+
+def parse_helm_values(value) -> dict:
+    """Accept an object or SAFE-6G JSON values, including JSON encoded twice."""
+    if isinstance(value, str):
+        value = json.loads(value)
+        if isinstance(value, str):
+            value = json.loads(value)
+    if not isinstance(value, dict):
+        raise ValueError("Helm VALUES must be a JSON object or dictionary")
+    # Ensure dictionary input is JSON serializable before broker persistence.
+    try:
+        json.dumps(value, allow_nan=False)
+    except TypeError as exc:
+        raise ValueError("Helm VALUES must contain only JSON-compatible values") from exc
+    return value
 
 
 class NodeTemplate(BaseModel):
@@ -260,6 +306,46 @@ class NodeTemplate(BaseModel):
     interfaces: Dict[str, Any]
     isJob: Optional[bool] = False
 
+    @model_validator(mode="after")
+    def validate_helm_inputs(self):
+        if not any(is_helm_artifact(a) for a in self.artifacts.values()):
+            return self
+        if len(self.artifacts) != 1:
+            raise ValueError("A Helm component must define exactly one artifact")
+        if self.isJob:
+            raise ValueError("HLO isJob is not supported for Helm workloads")
+        values_count = 0
+        for interface in self.interfaces.values():
+            if not isinstance(interface, dict):
+                raise ValueError("Helm interfaces must contain create inputs")
+            create = interface.get("create", {})
+            if not isinstance(create, dict):
+                raise ValueError("Helm create interface must be an object")
+            inputs = create.get("inputs", {})
+            if not isinstance(inputs, dict):
+                raise ValueError("Helm create inputs must be an object")
+            env_vars = inputs.get("envVars", [])
+            if not isinstance(env_vars, list):
+                raise ValueError("Helm envVars must be a list of mappings")
+            for env in env_vars:
+                if not isinstance(env, dict):
+                    raise ValueError("Helm envVars entries must be mappings")
+                if "VALUES" in env:
+                    parse_helm_values(env["VALUES"])
+                    values_count += 1
+            if inputs.get("namespace") is not None:
+                namespace = inputs["namespace"]
+                if (not isinstance(namespace, str)
+                        or not re.fullmatch(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?", namespace)):
+                    raise ValueError("Helm namespace must be a DNS label of at most 63 characters")
+            if inputs.get("timeout") is not None:
+                timeout = inputs["timeout"]
+                if isinstance(timeout, bool) or not str(timeout).isdigit() or int(timeout) <= 0:
+                    raise ValueError("Helm timeout must be positive seconds")
+        if values_count > 1:
+            raise ValueError("Helm must define at most one VALUES entry")
+        return self
+
 
 class TOSCA(BaseModel):
     '''
@@ -269,6 +355,65 @@ class TOSCA(BaseModel):
     description: str
     serviceOverlay: Optional[bool] = False
     node_templates: Dict[str, NodeTemplate]
+
+    @model_validator(mode="after")
+    def validate_helm_overlay(self):
+        if self.serviceOverlay and any(
+                is_helm_artifact(a) for node in self.node_templates.values()
+                for a in node.artifacts.values()):
+            raise ValueError("HLO-managed serviceOverlay is not supported for Helm workloads")
+        return self
+
+
+class HelmArtifactUpdate(BaseModel):
+    """Supplied artifact fields in the SAFE-6G TOSCA update format."""
+    model_config = {"extra": "forbid"}
+    file: Optional[str] = None
+    type: Optional[str] = None
+    repository: Optional[str] = None
+    is_private: Optional[bool] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+
+
+class HelmNodeUpdate(BaseModel):
+    """Partial node descriptor; omitted fields never acquire CREATE defaults."""
+    model_config = {"extra": "forbid"}
+    type: Optional[str] = None
+    requirements: Optional[List[CustomRequirement]] = None
+    artifacts: Optional[Dict[str, HelmArtifactUpdate]] = None
+    interfaces: Optional[Dict[str, Any]] = None
+    isJob: Optional[bool] = None
+
+
+class HelmServiceUpdate(BaseModel):
+    """Service descriptor containing only the existing nodes to update."""
+    model_config = {"extra": "forbid"}
+    tosca_definitions_version: str
+    description: Optional[str] = None
+    serviceOverlay: Optional[bool] = None
+    node_templates: Dict[str, HelmNodeUpdate] = Field(min_length=1)
+
+
+def validate_tosca_update(tosca_yaml: str, component: bool = False):
+    """Validate a TOSCA service/node update, preserving explicit field presence."""
+    data = yaml.safe_load(tosca_yaml)
+    if not isinstance(data, dict):
+        raise ValueError("A TOSCA update must be a YAML object")
+    def reject_deletion(value):
+        if isinstance(value, dict):
+            if "to_delete" in value:
+                raise ValueError("Field deletion through to_delete is not supported")
+            for key, nested in value.items():
+                # Chart values are opaque application configuration, not TOSCA
+                # update directives; a chart may legitimately use this key.
+                if key != "VALUES":
+                    reject_deletion(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                reject_deletion(nested)
+    reject_deletion(data)
+    return (HelmNodeUpdate if component else HelmServiceUpdate)(**data)
 
 
 def validate_tosca(tosca_yaml) -> TOSCA:

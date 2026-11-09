@@ -7,9 +7,11 @@ from asyncio import to_thread
 from typing import Any
 from fastapi import HTTPException, APIRouter, Body, BackgroundTasks, Query
 from fastapi.responses import JSONResponse
+import yaml
 from app.app_models.tosca_models import ServiceNotFound, validate_tosca,\
-    TOSCA_YAML_EXAMPLE, TOSCA_EXAMPLE
+    TOSCA_YAML_EXAMPLE, TOSCA_EXAMPLE, validate_tosca_update
 from app.api_clients import kafka_client
+from app.api_clients.cb_client import CBClient
 from app.services import continuum
 from app.utils.log import get_app_logger
 from app.utils import errors
@@ -79,6 +81,7 @@ def _is_in_progress_status(status: str) -> bool:
         ServiceComponentStatusEnum.MIGRATING,
         ServiceComponentStatusEnum.LOCATING,
         ServiceComponentStatusEnum.REMOVING,
+        ServiceComponentStatusEnum.UPDATING,
     }
 
 
@@ -499,12 +502,104 @@ def run_re_allocate_service(service_id: str) -> None:
 async def change_service_allocation_paramters(service_id: str,
                                               tosca_yaml: str = Body(
                                                   ...,
-                                                  example=TOSCA_YAML_EXAMPLE)):
-    '''
-    NOT READYET - needs proper implementation and integration in flow.
-    Update service allocation parameters
-    '''
-    raise HTTPException(status_code=501, detail="Not implemented")
+                                                  media_type="application/x-yaml",
+                                                  example=TOSCA_YAML_EXAMPLE),
+                                              to_delete: str | None = Query(None)):
+    """Update only the existing Helm components included in a TOSCA service."""
+    return await _patch_helm_descriptor(service_id, tosca_yaml, to_delete)
+
+
+@router.patch("/hlo_fe/services/{service_id}/component/{service_component}",
+              responses={200: {"description": "Helm update submitted"},
+                         400: {"description": "Invalid Helm update"},
+                         404: {"description": "Service or component not found"},
+                         409: {"description": "Component is not ready for update"},
+                         503: {"description": "Broker or Kafka unavailable"}})
+async def update_service_component(service_id: str, service_component: str,
+                                   tosca_yaml: str = Body(..., media_type="application/x-yaml"),
+                                   to_delete: str | None = Query(None)):
+    """Update an existing Helm component using a TOSCA node descriptor."""
+    return await _patch_helm_descriptor(service_id, tosca_yaml, to_delete,
+                                       service_component)
+
+
+async def _patch_helm_descriptor(service_id, tosca_yaml, to_delete,
+                                 component_name=None):
+    if to_delete is not None:
+        raise HTTPException(status_code=400, detail="Field deletion through to_delete is not supported")
+    try:
+        descriptor = validate_tosca_update(tosca_yaml, component=component_name is not None)
+        if component_name is None:
+            if any(getattr(descriptor, field) is None for field in descriptor.model_fields_set):
+                raise ValueError("Field deletion is not supported")
+            if descriptor.serviceOverlay is not None and descriptor.serviceOverlay:
+                raise ValueError("HLO-managed overlays are not supported for Helm updates")
+            nodes = descriptor.node_templates
+        else:
+            nodes = {component_name: descriptor}
+        await to_thread(_initiate_helm_update, service_id, nodes)
+    except (ValueError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except errors.aeriosError as exc:
+        raise HTTPException(status_code=_http_status_for_app_error(exc), detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Failed to initiate Helm update for service %s", service_id)
+        raise HTTPException(status_code=500, detail="Failed to initiate Helm update") from exc
+    return {"status": "service allocation parameters change initiated"}
+
+
+def _initiate_helm_update(service_id, nodes):
+    """Validate all targets, persist their updates, then confirm Kafka delivery."""
+    continuum.check_service_exists(service_id=service_id)
+    busy = {ServiceComponentStatusEnum.STARTING, ServiceComponentStatusEnum.LOCATING,
+            ServiceComponentStatusEnum.MIGRATING, ServiceComponentStatusEnum.OVERLOAD,
+            ServiceComponentStatusEnum.REMOVING, ServiceComponentStatusEnum.UPDATING}
+    if any(item.get("serviceComponentStatus") in busy
+           for item in continuum.get_service_status(service_id)):
+        raise errors.ConflictError("A service component operation is already in progress")
+    client = CBClient()
+    updates = {}
+    for name, node in nodes.items():
+        canonical = aeros_json_generator.adapt_service_component_name_to_k8s(name)
+        if not canonical:
+            raise errors.InvalidArgumentError("Component name must have a canonical identity")
+        component_id = f"{service_id}:Component:{canonical}"
+        if component_id in updates:
+            raise errors.InvalidArgumentError("Multiple nodes resolve to the same component identity")
+        existing = client.query_entity(component_id, params={"format": "simplified"})
+        if (not isinstance(existing, dict) or existing.get("id") != component_id
+                or existing.get("type") != "ServiceComponent" or existing.get("service") != service_id):
+            raise errors.ResourceNotFoundError(f"Service component {component_id} not found")
+        if existing.get("containerType") != "HelmChart":
+            raise errors.InvalidArgumentError("PATCH supports existing Helm workloads only")
+        if existing.get("serviceComponentStatus") != ServiceComponentStatusEnum.RUNNING:
+            raise errors.ConflictError("Only a running Helm component can be updated")
+        assigned = existing.get("infrastructureElement")
+        if not isinstance(assigned, str) or not assigned or assigned == "urn:ngsi-ld:null":
+            raise errors.ConflictError("The Helm component has no assigned infrastructure element")
+        requirements = None
+        if node.requirements is not None:
+            requirements = client.query_entity(existing["infrastructureElementRequirements"],
+                                                params={"format": "simplified"})
+        updates[component_id] = aeros_json_generator.AerOSContinuumEnitiesGenerator.update_helm_component(
+            component_id, node, existing, requirements)
+
+    writer = aeros_ngsild.AerosNgsild([])
+    attempted = []
+    try:
+        for component_id, changes in updates.items():
+            attempted.append(component_id)
+            writer.update_service_component_entity(component_id, changes)
+        kafka_client.produce_message(service_id=service_id)
+    except Exception:
+        # Broker writes and Kafka are not transactional. Mark only attempted
+        # targets failed, preserving their assignments and all unrelated nodes.
+        for component_id in attempted:
+            try:
+                continuum.set_service_component_status(component_id, ServiceComponentStatusEnum.FAILED)
+            except Exception:
+                logger.exception("Failed to mark Helm update target %s failed", component_id)
+        raise
 
 
 def revert_deallocate_intent(service_id: str) -> None:

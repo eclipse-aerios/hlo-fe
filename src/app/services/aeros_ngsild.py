@@ -42,6 +42,19 @@ class AerosNgsild:
                 self.create_network_port_entity(item)
         return self.success
 
+    def update_service_component_entity(self, component_id: str, changes: dict):
+        """Patch supplied Helm attributes on an existing component only."""
+        attributes = {
+            key: {"type": "Relationship", "object": value}
+            if key == "serviceComponentStatus" else {"type": "Property", "value": value}
+            for key, value in changes.items()
+        }
+        result = self.cb_client.patch_entity(entity_id=component_id, upd_object=attributes)
+        if result != 204:
+            from app.utils.errors import ServiceUnavailableError
+            raise ServiceUnavailableError("Broker did not confirm the complete component update")
+        return result
+
     def create_service_entity(self, item: aeros_c.Service):
         """
             Create Service NGSI-LD entity
@@ -98,6 +111,10 @@ class AerosNgsild:
             **({"service": {"type": "Relationship", "object": item.service}} if item.service and item.service != "urn:ngsi-ld:null" else {}),
             **({"serviceComponentStatus": {"type": "Relationship", "object": item.serviceComponentStatus}} if item.serviceComponentStatus and item.serviceComponentStatus != "urn:ngsi-ld:null" else {}),
             **({"containerImage": {"type": "Property", "value": item.containerImage}} if item.containerImage and item.containerImage != "urn:ngsi-ld:null" else {}),
+            **({"containerResource": {"type": "Property", "value": item.containerResource}} if item.containerResource and item.containerResource != "urn:ngsi-ld:null" else {}),
+            **({"containerType": {"type": "Property", "value": item.containerType}} if item.containerType else {}),
+            **({"namespace": {"type": "Property", "value": item.namespace}} if item.namespace else {}),
+            **({"timeout": {"type": "Property", "value": item.timeout}} if item.timeout else {}),
             **({"infrastructureElementRequirements": {"type": "Relationship", "object": item.infrastructureElementRequirements}} if item.infrastructureElementRequirements and item.infrastructureElementRequirements != "urn:ngsi-ld:null" else {}),
             **({"networkPorts": {"type": "Relationship", "object": item.networkPorts}} if item.networkPorts and item.networkPorts != "urn:ngsi-ld:null" else {}),
             **({"cliArgs": {"type": "Property", "value":  [cli_dict.model_dump() for cli_dict in item.cliArgs]}} if item.cliArgs and item.cliArgs != "urn:ngsi-ld:null" else {}),
