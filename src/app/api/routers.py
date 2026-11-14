@@ -505,7 +505,7 @@ async def change_service_allocation_paramters(service_id: str,
                                                   media_type="application/x-yaml",
                                                   example=TOSCA_YAML_EXAMPLE),
                                               to_delete: str | None = Query(None)):
-    """Update only the existing Helm components included in a TOSCA service."""
+    """Update only the existing workload components included in a TOSCA service."""
     return await _patch_helm_descriptor(service_id, tosca_yaml, to_delete)
 
 
@@ -518,7 +518,7 @@ async def change_service_allocation_paramters(service_id: str,
 async def update_service_component(service_id: str, service_component: str,
                                    tosca_yaml: str = Body(..., media_type="application/x-yaml"),
                                    to_delete: str | None = Query(None)):
-    """Update an existing Helm component using a TOSCA node descriptor."""
+    """Update an existing workload component using a TOSCA node descriptor."""
     return await _patch_helm_descriptor(service_id, tosca_yaml, to_delete,
                                        service_component)
 
@@ -529,15 +529,18 @@ async def _patch_helm_descriptor(service_id, tosca_yaml, to_delete,
         raise HTTPException(status_code=400, detail="Field deletion through to_delete is not supported")
     try:
         descriptor = validate_tosca_update(tosca_yaml, component=component_name is not None)
+        service_overlay = None
         if component_name is None:
             if any(getattr(descriptor, field) is None for field in descriptor.model_fields_set):
                 raise ValueError("Field deletion is not supported")
             if descriptor.serviceOverlay is not None and descriptor.serviceOverlay:
                 raise ValueError("HLO-managed overlays are not supported for Helm updates")
+            service_overlay = descriptor.serviceOverlay
             nodes = descriptor.node_templates
         else:
             nodes = {component_name: descriptor}
-        await to_thread(_initiate_helm_update, service_id, nodes)
+        await to_thread(_initiate_helm_update, service_id, nodes,
+                        service_overlay=service_overlay)
     except (ValueError, yaml.YAMLError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except errors.aeriosError as exc:
@@ -548,7 +551,36 @@ async def _patch_helm_descriptor(service_id, tosca_yaml, to_delete,
     return {"status": "service allocation parameters change initiated"}
 
 
-def _initiate_helm_update(service_id, nodes):
+def _patch_workload_backend(existing, client, assigned):
+    """Identify the stored workload using its actual assignment, never placement."""
+    container_type = existing.get("containerType")
+    if container_type not in (None, "", "Docker", "HelmChart"):
+        raise errors.InvalidArgumentError("Unsupported stored workload type for PATCH")
+    infrastructure = client.query_entity(assigned, params={"format": "simplified"})
+    if (not isinstance(infrastructure, dict) or infrastructure.get("id") != assigned
+            or infrastructure.get("type") != "InfrastructureElement"):
+        raise errors.InvalidArgumentError("PATCH requires the existing assigned infrastructure element")
+    technology = infrastructure.get("containerTechnology")
+    if container_type == "HelmChart":
+        if technology != "Kubernetes":
+            raise errors.InvalidArgumentError("Helm workloads require a Kubernetes target")
+        return "helm"
+
+    # Older image entities have no containerType. Accept that established
+    # representation only when image metadata and the assigned backend agree.
+    image = existing.get("containerImage")
+    resource = existing.get("containerResource")
+    if (not isinstance(image, str) or not image or any(c.isspace() for c in image)
+            or "|" in image or "://" in image or "\x00" in image
+            or resource not in (None, "", image)):
+        raise errors.InvalidArgumentError("PATCH requires an unambiguous stored native image")
+    aeros_json_generator.AerOSContinuumEnitiesGenerator._validate_native_image_reference(image)
+    if technology not in ("Docker", "Kubernetes"):
+        raise errors.InvalidArgumentError("Unsupported assigned backend for native PATCH")
+    return "docker" if technology == "Docker" else "k8s"
+
+
+def _initiate_helm_update(service_id, nodes, service_overlay=None):
     """Validate all targets, persist their updates, then confirm Kafka delivery."""
     continuum.check_service_exists(service_id=service_id)
     busy = {ServiceComponentStatusEnum.STARTING, ServiceComponentStatusEnum.LOCATING,
@@ -559,31 +591,52 @@ def _initiate_helm_update(service_id, nodes):
         raise errors.ConflictError("A service component operation is already in progress")
     client = CBClient()
     updates = {}
+    seen = set()
     for name, node in nodes.items():
         canonical = aeros_json_generator.adapt_service_component_name_to_k8s(name)
         if not canonical:
             raise errors.InvalidArgumentError("Component name must have a canonical identity")
         component_id = f"{service_id}:Component:{canonical}"
-        if component_id in updates:
+        if component_id in seen:
             raise errors.InvalidArgumentError("Multiple nodes resolve to the same component identity")
+        seen.add(component_id)
         existing = client.query_entity(component_id, params={"format": "simplified"})
         if (not isinstance(existing, dict) or existing.get("id") != component_id
                 or existing.get("type") != "ServiceComponent" or existing.get("service") != service_id):
             raise errors.ResourceNotFoundError(f"Service component {component_id} not found")
-        if existing.get("containerType") != "HelmChart":
-            raise errors.InvalidArgumentError("PATCH supports existing Helm workloads only")
         if existing.get("serviceComponentStatus") != ServiceComponentStatusEnum.RUNNING:
-            raise errors.ConflictError("Only a running Helm component can be updated")
+            message = ("Only a running Helm component can be updated"
+                       if existing.get("containerType") == "HelmChart"
+                       else "Only a running native component can be updated")
+            raise errors.ConflictError(message)
         assigned = existing.get("infrastructureElement")
         if not isinstance(assigned, str) or not assigned or assigned == "urn:ngsi-ld:null":
-            raise errors.ConflictError("The Helm component has no assigned infrastructure element")
-        requirements = None
-        if node.requirements is not None:
-            requirements = client.query_entity(existing["infrastructureElementRequirements"],
-                                                params={"format": "simplified"})
-        updates[component_id] = aeros_json_generator.AerOSContinuumEnitiesGenerator.update_helm_component(
-            component_id, node, existing, requirements)
+            message = ("The Helm component has no assigned infrastructure element"
+                       if existing.get("containerType") == "HelmChart"
+                       else "The native component has no assigned infrastructure element")
+            raise errors.ConflictError(message)
+        backend = _patch_workload_backend(existing, client, assigned)
+        if backend == "helm":
+            requirements = None
+            if node.requirements is not None:
+                requirements = client.query_entity(existing["infrastructureElementRequirements"],
+                                                    params={"format": "simplified"})
+            changes = aeros_json_generator.AerOSContinuumEnitiesGenerator.update_helm_component(
+                component_id, node, existing, requirements)
+        else:
+            if service_overlay is not None:
+                raise errors.InvalidArgumentError("Native PATCH cannot modify overlay configuration")
+            changes = aeros_json_generator.AerOSContinuumEnitiesGenerator.update_native_component(
+                component_id, node, existing)
+            if not changes:
+                # No operator reconciliation is guaranteed for identical data.
+                # Keep native no-ops RUNNING and out of the publication batch.
+                continue
+            changes["serviceComponentStatus"] = ServiceComponentStatusEnum.UPDATING
+        updates[component_id] = changes
 
+    if not updates:
+        return
     writer = aeros_ngsild.AerosNgsild([])
     attempted = []
     try:

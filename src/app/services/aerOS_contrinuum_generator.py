@@ -175,6 +175,206 @@ class AerOSContinuumEnitiesGenerator:
         return image, "Docker", username, password, private
 
     @classmethod
+    def update_native_component(cls, component_id, node, existing):
+        """Prepare native image/env/CLI changes without mutating stored data.
+
+        Workload and assigned-backend checks belong to the PATCH preflight.
+        This merger deliberately does not apply CREATE defaults, reinterpret
+        native VALUES as Helm data, or add an UPDATING status. An empty result
+        means the effective native descriptor is unchanged.
+        """
+        if node.type is not None and node.type != "tosca.nodes.Container.Application":
+            raise ValueError("Only container application nodes support native updates")
+        for field in node.model_fields_set:
+            if getattr(node, field) is None:
+                raise ValueError(f"Field deletion is not supported: {field}")
+        if existing.get("containerType") not in (None, "", "Docker"):
+            raise ValueError("PATCH cannot convert Helm workloads to image workloads")
+        for field in ("exposePorts", "isPrivate", "isJob"):
+            value = existing.get(field)
+            if value is not None and not isinstance(value, bool):
+                raise ValueError("Invalid stored native runtime flag")
+        if existing.get("isJob"):
+            raise ValueError("Native Job updates are not supported")
+        if "isJob" in node.model_fields_set or "requirements" in node.model_fields_set:
+            raise ValueError("Native PATCH cannot modify jobs, networking or placement requirements")
+
+        previous_env = existing.get("envVars")
+        previous_env = [] if previous_env is None else previous_env
+        previous_cli = existing.get("cliArgs")
+        previous_cli = [] if previous_cli is None else previous_cli
+        # A changed image also forwards stored env/CLI downstream. Reject
+        # malformed persisted values even if this request omits those fields.
+        cls._native_key_values(previous_env, environment=True)
+        cls._native_key_values(previous_cli)
+
+        changes = {}
+        if node.artifacts is not None:
+            if len(node.artifacts) != 1:
+                raise ValueError("A native update must define exactly one artifact")
+            supplied = next(iter(node.artifacts.values())).model_dump(exclude_unset=True)
+            if set(supplied) - {"file", "type", "repository"}:
+                raise ValueError("Native PATCH cannot modify registry credentials")
+            if any(value is None or value == "" for value in supplied.values()):
+                raise ValueError("Artifact field deletion is not supported")
+            if "type" in supplied:
+                if "HelmChart" in supplied["type"]:
+                    raise ValueError("PATCH cannot convert image workloads to Helm workloads")
+                if supplied["type"] != "tosca.artifacts.Deployment.Image.Container.Docker":
+                    raise ValueError("Unsupported native image artifact type")
+            if "repository" in supplied and "file" not in supplied:
+                raise ValueError("Native repository changes require an explicit image file")
+            if "file" in supplied:
+                image = supplied["file"]
+                repository = supplied.get("repository")
+                if repository:
+                    if (any(c.isspace() for c in repository) or "|" in repository
+                            or "://" in repository or "\x00" in repository):
+                        raise ValueError("Native repository must be an image registry or path")
+                    # The established TOSCA default is a Docker Hub sentinel.
+                    # A real registry containing 'docker' is still a registry;
+                    # do not copy CREATE's substring-based omission here.
+                    if repository != "docker_hub":
+                        image = f"{repository.rstrip('/')}/{image.lstrip('/')}"
+                cls._validate_native_image_reference(image)
+                if image != existing.get("containerImage"):
+                    changes["containerImage"] = image
+                    if (existing.get("containerResource")
+                            and existing["containerResource"] == existing.get("containerImage")):
+                        changes["containerResource"] = image
+
+        requested_env = {}
+        requested_cli = None
+        for interface in (node.interfaces or {}).values():
+            if not isinstance(interface, dict) or set(interface) - {"create"}:
+                raise ValueError("Native updates use the TOSCA create interface inputs")
+            create = interface.get("create", {})
+            if not isinstance(create, dict) or set(create) - {"implementation", "inputs"}:
+                raise ValueError("Invalid native create interface")
+            inputs = create.get("inputs", {})
+            if not isinstance(inputs, dict) or set(inputs) - {"envVars", "cliArgs"}:
+                raise ValueError("Unsupported native update inputs")
+            if "envVars" in inputs:
+                entries = inputs["envVars"]
+                if (not isinstance(entries, list) or not entries
+                        or any(not isinstance(entry, dict) or not entry for entry in entries)):
+                    raise ValueError("Native envVars must be a nonempty list of mappings")
+                for entry in entries:
+                    for key, value in entry.items():
+                        if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
+                            raise ValueError("Native environment names must be nonempty strings")
+                        if value is None or not isinstance(value, (str, int, float, bool)):
+                            raise ValueError("Native environment values must be strings or scalars")
+                        if key in requested_env:
+                            raise ValueError("Duplicate native environment entries are not supported")
+                        requested_env[key] = str(value)
+            if "cliArgs" in inputs:
+                entries = inputs["cliArgs"]
+                if (not isinstance(entries, list) or not entries
+                        or any(not isinstance(entry, dict) or not entry for entry in entries)):
+                    raise ValueError("Native cliArgs must be a nonempty list of mappings")
+                if requested_cli is not None:
+                    raise ValueError("Native CLI replacement may be supplied only once")
+                requested_cli = []
+                for entry in entries:
+                    for key, value in entry.items():
+                        if not isinstance(key, str) or not key or "\x00" in key:
+                            raise ValueError("Native CLI argument names must be nonempty strings")
+                        if value is None or not isinstance(value, (str, int, float, bool)):
+                            raise ValueError("Native CLI argument values must be strings or scalars")
+                        requested_cli.append({"key": key, "value": str(value)})
+
+        if requested_env:
+            # Update in place logically, retaining entry positions. Reordering a
+            # same-valued variable must not fabricate a native update/no-op.
+            env_vars = [dict(entry) for entry in previous_env]
+            present = set()
+            for entry in env_vars:
+                key = entry["key"]
+                present.add(key)
+                if key in requested_env:
+                    entry["value"] = requested_env[key]
+            env_vars.extend({"key": key, "value": value}
+                            for key, value in requested_env.items() if key not in present)
+            if (cls._native_key_values(env_vars, environment=True)
+                    != cls._native_key_values(previous_env, environment=True)):
+                changes["envVars"] = env_vars
+
+        if (requested_cli is not None
+                and cls._native_key_values(requested_cli)
+                != cls._native_key_values(previous_cli)):
+            changes["cliArgs"] = requested_cli
+        return changes
+
+    @staticmethod
+    def _native_key_values(entries, *, environment=False):
+        """Compare the effective string representation used by native transport."""
+        if (not isinstance(entries, list)
+                or any(not isinstance(entry, dict)
+                       or not isinstance(entry.get("key"), str) or not entry["key"]
+                       or "\x00" in entry["key"] or (environment and "=" in entry["key"])
+                       or (entry.get("value") is not None
+                           and not isinstance(entry["value"], str))
+                       for entry in entries)):
+            raise ValueError("The stored native key/value configuration is invalid")
+        return [(entry["key"], str(entry.get("value"))
+                 if entry.get("value") is not None else "") for entry in entries]
+
+    @staticmethod
+    def _validate_native_image_reference(image):
+        """Check reference structure without parsing Helm tags or doing IO."""
+        error = "Native image must be a complete container image reference"
+        if (not isinstance(image, str) or not image
+                or not re.fullmatch(r"[A-Za-z0-9._+:/@\[\]-]+", image)
+                or "://" in image or image.count("@") > 1):
+            raise ValueError(error)
+        name_tag, digest_separator, digest = image.partition("@")
+        if digest_separator:
+            algorithm, separator, encoded = digest.partition(":")
+            if (not separator or not re.fullmatch(r"[a-z][a-z0-9_+.-]*", algorithm)
+                    or not re.fullmatch(r"[a-fA-F0-9]{32,}", encoded)):
+                raise ValueError(error)
+            digest_lengths = {"sha256": 64, "sha384": 96, "sha512": 128}
+            if algorithm in digest_lengths and len(encoded) != digest_lengths[algorithm]:
+                raise ValueError(error)
+        if name_tag.rfind(":") > name_tag.rfind("/"):
+            name, tag = name_tag.rsplit(":", 1)
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
+                raise ValueError(error)
+        else:
+            name = name_tag
+        components = name.split("/")
+        if not name or any(not component for component in components):
+            raise ValueError(error)
+        if (len(components) > 1 and ("." in components[0] or ":" in components[0]
+                                    or components[0] == "localhost" or components[0].startswith("["))):
+            registry = components.pop(0)
+            if registry.startswith("["):
+                import ipaddress
+                host, bracket, suffix = registry[1:].partition("]")
+                try:
+                    ipaddress.IPv6Address(host)
+                except ValueError as exc:
+                    raise ValueError(error) from exc
+                if not bracket or (suffix and not suffix.startswith(":")):
+                    raise ValueError(error)
+                port = suffix[1:] if suffix else None
+            else:
+                host, separator, port_value = registry.partition(":")
+                if any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", part)
+                       for part in host.split(".")):
+                    raise ValueError(error)
+                port = port_value if separator else None
+            if port is not None and (not port.isascii() or not port.isdigit()
+                                     or not 1 <= int(port) <= 65535):
+                raise ValueError(error)
+        if (len(name) > 255 or not components
+                or any(not re.fullmatch(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*", component)
+                       for component in components)):
+            raise ValueError(error)
+        return image
+
+    @classmethod
     def update_helm_component(cls, component_id, node, existing,
                               persisted_requirements=None):
         """Merge the supported TOSCA update fields without changing placement.

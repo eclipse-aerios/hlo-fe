@@ -27,6 +27,18 @@ UPDATING = "urn:ngsi-ld:ServiceComponentStatus:Updating"
 def broker_fixture():
     """Requirements intentionally differ from the actual deployed allocation."""
     broker = {SERVICE: dict(id=SERVICE, type="Service", actionType="DEPLOYED", hasOverlay=False)}
+    # The cross-repository pipeline uses this same assigned IE. Keep its full
+    # fixture metadata stable so enrichment does not look like a PATCH write.
+    broker[ASSIGNED] = dict(
+        id=ASSIGNED, type="InfrastructureElement", hostname="actually-assigned",
+        containerTechnology="Kubernetes", domain="urn:ngsi-ld:Domain:assigned-domain",
+        lowLevelOrchestrator="urn:ngsi-ld:LowLevelOrchestrator:assigned-domain",
+        internalIpAddress="10.0.0.1", macAddress="00:00", cpuCores=4,
+        currentCpuUsage=5, ramCapacity=1024, availableRam=900, currentRamUsage=124,
+        avgPowerConsumption=10, currentPowerConsumption=10, realTimeCapable=False,
+        cpuArchitecture="x64", operatingSystem=None, infrastructureElementTier=None,
+        infrastructureElementStatus="urn:ngsi-ld:InfrastructureElementStatus:Ready",
+        location=None)
     for identity in (COMPONENT, SECOND, NATIVE):
         broker[identity] = dict(id=identity, type="ServiceComponent", service=SERVICE,
             serviceComponentStatus=RUNNING, infrastructureElement=ASSIGNED,
