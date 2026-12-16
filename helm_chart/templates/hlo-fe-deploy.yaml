@@ -29,10 +29,6 @@ spec:
           value: "{{ .Values.EnvVar.port }}"
         - name: BOOTSTRAP_SERVERS
           value: "{{ .Values.EnvVar.bootstrapServers }}"
-        - name: GROUP_ID
-          value: "{{ .Values.EnvVar.groupId }}"
-        - name: AUTO_OFFSET_RESET
-          value: "{{ .Values.EnvVar.autoOffsetReset }}"
         - name: PRODUCER_TOPIC
           value: "{{ .Values.EnvVar.producerTopic }}"
         - name: K8S_SHIM_URL
