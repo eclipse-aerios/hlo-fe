@@ -11,7 +11,7 @@ logger.info('**HLO FE-EP engine started**')
 logger.info("DEV_MODE: %s", config.DEV)
 logger.info("CB URL: %s", config.CB_URL)
 logger.info("CB PORT: %s", config.CB_PORT)
-logger.info("REDPANDA BROKER: %s", config.producer_config['bootstrap.servers'])
+logger.info("NATS BROKER: %s", config.producer_config['bootstrap.servers'])
 logger.info("PRODUCER_TOPIC: %s", config.PRODUCER_TOPIC)
 logger.info("TOKEN_URL: %s", config.TOKEN_URL)
 

@@ -28,23 +28,25 @@ TOKEN_URL = f"{K8S_SHIM_URL}:{K8S_SHIM_PORT}/token"
 PARENT_PATH = os.path.dirname(__file__)
 LOG_PATH = PARENT_PATH + '/log/fe.log'
 
-# RedPanda Consumer configuration
+# NATS JetStream producer configuration
+# BOOTSTRAP_SERVERS keeps its name but now holds the NATS URL(s).
+# PRODUCER_TOPIC is used verbatim as the JetStream subject.
 producer_config = {
     'bootstrap.servers':
     os.environ.get('BOOTSTRAP_SERVERS',
-                   'redpanda-0.redpanda.redpanda.svc.cluster.local:9093'),
+                   'nats://nats.nats.svc.cluster.local:4222'),
     'client.id':
     'python-producer',
-    'acks':
-    'all',  # Ensures better data durability
-    'retries':
-    5,  # Number of retries if the message fails to send
-    'retry.backoff.ms':
-    300  # Interval between retries
-    # 'group.id':
-    # os.environ.get('GROUP_ID', 'python-consumer'),
-    # 'auto.offset.reset':
-    # os.environ.get('AUTO_OFFSET_RESET', 'earliest')
+    # Stream holding all HLO subjects; created on first publish if missing.
+    'stream':
+    os.environ.get('STREAM_NAME', 'HLO'),
+    'stream.subjects':
+    os.environ.get('STREAM_SUBJECTS',
+                   'fe2data,data2allocator,allocator2deployment').split(','),
+    'connect.timeout':
+    5,  # Seconds to wait for the initial connection
+    'max.reconnect.attempts':
+    5,  # Reconnects before the client gives up and the producer is reset
 }
 
 existing_services = {}
