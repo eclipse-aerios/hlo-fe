@@ -40,17 +40,17 @@ with fe.load_patch_runtime(broker) as rt:
         response = fe.call_service(rt, fe.service_update({'Web_Chart': node}))
     assert 'initiated' in response['status']
     assert len(rt.producer.messages) == 1
-    wire = rt.producer.messages[0]['value']
-    assert rt.kafka.front_end_pb2.HLODataAggregatorOutput.FromString(wire).service.id == fe.SERVICE
+    assert rt.producer.messages[0]['subject'] == fe.SUBJECT
+    wire = rt.producer.messages[0]['payload']
+    assert rt.nats.front_end_pb2.HLODataAggregatorOutput.FromString(wire).service.id == fe.SERVICE
     assert broker.entities[fe.COMPONENT]['serviceComponentStatus'] == fe.UPDATING
 print(json.dumps(dict(broker=broker.entities, before=before, fe_wire=wire.hex(), scenario=scenario)))
 """
 
 
-AGGREGATOR = """
+AGGREGATOR = deployment_pipeline.AGGREGATOR_SETUP + """
 import copy
 from unittest.mock import Mock, patch
-import test_helm_deployment as da
 payload = json.load(sys.stdin)
 broker = payload['broker']
 ie = da.candidate('actually-assigned').model_dump()
@@ -65,7 +65,7 @@ broker[ie['id']] = ie
 client = Mock()
 client.query_entity.side_effect = lambda entity_id, **kwargs: copy.deepcopy(broker[entity_id])
 client.query_entities.side_effect = lambda *args, **kwargs: [copy.deepcopy(e) for e in broker.values() if e['type'] == 'ServiceComponent']
-service_id = da.KAFKA.parse_from_bytes(bytes.fromhex(payload['fe_wire'])).service.id
+service_id = serializer.parse_from_bytes(bytes.fromhex(payload['fe_wire'])).service.id
 with patch.object(da.NGSI, 'CBClient', return_value=client), patch.object(da.NGSI, 'get_helm_candidate') as initial_filter:
     requirements = da.NGSI.create_hlo_allocator_py(service_id)
 initial_filter.assert_not_called()
@@ -76,14 +76,12 @@ assert requirements[0].service_component_definition.infrastructureElement.id == 
 assert all(call.kwargs.get('entity_id', call.args[0] if call.args else '') not in [
     e['infrastructureElementRequirements'] for e in broker.values() if e['type'] == 'ServiceComponent']
     for call in client.query_entity.call_args_list)
-payload['wire'] = da.KAFKA.create_hloallocator_output(requirements).SerializeToString().hex()
+payload['wire'] = serializer.create_hloallocator_output(requirements).SerializeToString().hex()
 print(json.dumps(payload))
 """
 
 
-ALLOCATOR = """
-from unittest.mock import patch
-import test_helm_allocation as alloc
+ALLOCATOR = deployment_pipeline.ALLOCATOR_SETUP + """
 payload = json.load(sys.stdin)
 message = alloc.ALLOCATOR.HLOAllocatorInput.FromString(bytes.fromhex(payload['wire']))
 expected = message.service_component_requirements[0].service_component_definition.SerializeToString()
@@ -96,11 +94,9 @@ print(json.dumps(payload))
 """
 
 
-DEPLOYMENT = """
+DEPLOYMENT = deployment_pipeline.DEPLOYMENT_SETUP + """
 import asyncio, copy
-from unittest.mock import Mock, patch
 import requests, yaml
-import test_helm_deployment as de
 payload = json.load(sys.stdin)
 broker = payload['broker']
 domain_calls, llo_calls, writes = [], [], []

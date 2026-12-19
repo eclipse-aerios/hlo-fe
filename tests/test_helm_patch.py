@@ -5,13 +5,20 @@ import copy
 from contextlib import contextmanager
 import importlib
 import json
+import os
 from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import yaml
+from fastapi import BackgroundTasks
+from nats.aio.client import Client
+from nats.aio.msg import Msg
+from nats.errors import TimeoutError as NatsTimeoutError
+from nats.js.api import PubAck
+from nats.js.errors import ServiceUnavailableError as JetStreamError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +29,7 @@ NATIVE = SERVICE + ":Component:native"
 ASSIGNED = "urn:ngsi-ld:InfrastructureElement:actually-assigned"
 RUNNING = "urn:ngsi-ld:ServiceComponentStatus:Running"
 UPDATING = "urn:ngsi-ld:ServiceComponentStatus:Updating"
+SUBJECT = "fe2data"
 
 
 def broker_fixture():
@@ -67,10 +75,22 @@ class MemoryBroker:
         return copy.deepcopy(self.entities.get(entity_id))
 
     def query_entities(self, params=None):
+        if (params or {}).get("type") == "Domain":
+            return [{"id": "urn:ngsi-ld:Domain:host", "type": "Domain"}]
         service_id = (params or {}).get("q", '').split('"')
         service_id = service_id[1] if len(service_id) > 1 else SERVICE
         return [copy.deepcopy(e) for e in self.entities.values()
                 if e.get("type") == "ServiceComponent" and e.get("service") == service_id]
+
+    def create_entity(self, create_object):
+        entity = copy.deepcopy(create_object)
+        for key, attr in entity.items():
+            if isinstance(attr, dict):
+                entity[key] = attr.get("value", attr.get("object"))
+            elif isinstance(attr, list):
+                entity[key] = [item["object"] for item in attr]
+        self.entities[entity["id"]] = entity
+        return 201
 
     def patch_entity(self, entity_id, upd_object):
         self.patches.append((entity_id, copy.deepcopy(upd_object)))
@@ -83,30 +103,36 @@ class MemoryBroker:
         return True
 
 
-class ConfirmingProducer:
+class OfflineNats(Client):
+    """Keep nats-py's JetStream requests and PubAck decoding, stub the wire."""
+
     def __init__(self):
+        super().__init__()
         self.messages = []
-        self.error = None
-        self.confirm = True
+        self.publish_error = None
+        self.drain = AsyncMock()
 
-    def produce(self, **kwargs):
-        self.messages.append(kwargs)
-
-    def flush(self, **kwargs):
-        if self.confirm and self.messages:
-            message = Mock()
-            self.messages[-1]["callback"](self.error, message)
-        return 0
-
-    def purge(self, **kwargs):
-        pass
+    async def request(self, subject, payload=b"", *, timeout, headers=None):
+        if subject == "$JS.API.STREAM.INFO.HLO":
+            response = {"config": {"name": "HLO", "subjects": [SUBJECT]},
+                        "state": {"messages": 0, "bytes": 0, "first_seq": 0,
+                                  "last_seq": 0, "consumer_count": 0}}
+        elif subject == SUBJECT:
+            self.messages.append(dict(subject=subject, payload=payload, timeout=timeout, headers=headers))
+            if isinstance(self.publish_error, Exception):
+                raise self.publish_error
+            response = ({"error": self.publish_error} if self.publish_error else
+                        {"stream": "HLO", "seq": len(self.messages)})
+        else:
+            raise AssertionError(f"Unexpected NATS request on {subject}")
+        return Msg(self, data=json.dumps(response).encode())
 
 
 @contextmanager
 def load_patch_runtime(broker=None, producer=None):
-    """Import real FE routing, validators, broker helpers and Kafka serialization."""
+    """Import real FE routing, validators, broker helpers and NATS publisher."""
     broker = broker if broker is not None else MemoryBroker()
-    producer = producer if producer is not None else ConfirmingProducer()
+    producer = producer if producer is not None else OfflineNats()
     modules = {}
     for name in ("app", "app.app_models", "app.services", "app.api_clients", "app.utils", "app.api"):
         module = types.ModuleType(name)
@@ -115,31 +141,34 @@ def load_patch_runtime(broker=None, producer=None):
     for name, attrs in {
         "app.utils.log": {"get_app_logger": lambda: Mock()},
         "app.api_clients.cb_client": {"CBClient": lambda: broker},
-        "app.config": {"DEV": False, "PRODUCER_TOPIC": "frontend2data", "producer_config": {}},
-        "confluent_kafka": {"Producer": lambda *_: producer,
-                            "KafkaException": type("KafkaException", (Exception,), {})},
     }.items():
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
         modules[name] = module
-    with patch.dict(sys.modules, modules):
+    env = {"PRODUCER_TOPIC": SUBJECT, "STREAM_NAME": "HLO",
+           "BOOTSTRAP_SERVERS": "nats://offline.invalid:4222"}
+    connect = AsyncMock(return_value=producer)
+    with patch.dict(os.environ, env), patch.dict(sys.modules, modules), patch("nats.connect", connect):
         for name in list(sys.modules):
             if name.startswith("app.") and name not in modules:
                 del sys.modules[name]
         load = importlib.import_module
         runtime = types.SimpleNamespace(
-            broker=broker, producer=producer,
+            broker=broker, producer=producer, connect=connect,
             router=load("app.api.routers"), continuum=load("app.services.continuum"),
-            kafka=load("app.api_clients.kafka_client"),
+            nats=load("app.api_clients.nats_client"),
             generator=load("app.services.aerOS_contrinuum_generator"),
             ngsi=load("app.services.aeros_ngsild"), models=load("app.app_models.tosca_models"),
             errors=load("app.utils.errors"))
-        async def run_inline(function, *args, **kwargs):
-            # Isolate the scheduling boundary; no worker pool or event-loop
-            # executor teardown is needed for the offline broker/publisher.
-            return function(*args, **kwargs)
-        with patch.object(runtime.router, "to_thread", side_effect=run_inline):
+        try:
             yield runtime
+        finally:
+            # Each isolated import owns its own lazy producer loop.
+            if runtime.nats._loop is not None:
+                runtime.nats.reset_producer()
+                runtime.nats._loop.call_soon_threadsafe(runtime.nats._loop.stop)
+                runtime.nats._loop_thread.join(timeout=5)
+                runtime.nats._loop.close()
 
 
 def node_update(**inputs):
@@ -173,8 +202,14 @@ class HelmPatchFrontendTests(unittest.TestCase):
         self.assertEqual(next(e["value"] for e in current["envVars"] if e["key"] == "VALUES"), {"replicaCount": 2})
         for identity in (SECOND, NATIVE, SERVICE, before[COMPONENT]["infrastructureElementRequirements"]):
             self.assertEqual(self.rt.broker.entities[identity], before[identity])
-        wire = self.rt.producer.messages[0]["value"]
-        message = self.rt.kafka.front_end_pb2.HLODataAggregatorOutput.FromString(wire)
+        self.assertEqual(len(self.rt.producer.messages), 1)
+        publication = self.rt.producer.messages[0]
+        self.assertEqual(publication["subject"], SUBJECT)
+        self.assertIsNone(publication["headers"])
+        self.assertEqual(publication["timeout"], 10.0)
+        wire = publication["payload"]
+        self.assertIsInstance(wire, bytes)
+        message = self.rt.nats.front_end_pb2.HLODataAggregatorOutput.FromString(wire)
         self.assertEqual(message.service.id, SERVICE)
 
     def test_multiple_component_patch_updates_only_requested_existing_helm_nodes(self):
@@ -191,6 +226,9 @@ class HelmPatchFrontendTests(unittest.TestCase):
         self.assertIn("initiated", result["status"])
         self.assertEqual(self.rt.broker.patches[0][0], COMPONENT)
         self.assertEqual(self.rt.broker.entities[COMPONENT]["namespace"], "updated")
+        self.assertEqual(len(self.rt.producer.messages), 1)
+        wire = self.rt.producer.messages[0]["payload"]
+        self.assertEqual(self.rt.nats.front_end_pb2.HLODataAggregatorOutput.FromString(wire).service.id, SERVICE)
 
     def test_chart_version_and_omitted_credentials_and_boolean_fields_are_preserved(self):
         node = node_update()
@@ -314,18 +352,25 @@ class HelmPatchFrontendTests(unittest.TestCase):
         self.assertEqual(self.rt.broker.patches, [])
         self.assertEqual(self.rt.producer.messages, [])
 
-    def test_broker_persistence_and_kafka_delivery_failures_are_not_success(self):
+    def test_broker_persistence_and_nats_delivery_failures_are_not_success(self):
         self.rt.broker.result = 207
         with self.assertRaises(self.rt.router.HTTPException) as caught:
             call_service(self.rt)
         self.assertEqual(caught.exception.status_code, 503)
         self.assertEqual(self.rt.producer.messages, [])
-        for error, confirm in (("delivery failed", True), (None, False)):
-            with self.subTest(error=error, confirm=confirm), load_patch_runtime() as rt:
-                rt.producer.error, rt.producer.confirm = error, confirm
+        self.rt.connect.assert_not_awaited()
+        for error, cause in (({"code": 503, "description": "delivery failed"}, JetStreamError),
+                             (NatsTimeoutError(), NatsTimeoutError)):
+            with self.subTest(error=error), load_patch_runtime() as rt:
+                rt.producer.publish_error = error
                 with self.assertRaises(rt.router.HTTPException) as caught:
                     call_service(rt)
                 self.assertEqual(caught.exception.status_code, 503)
+                self.assertIsInstance(caught.exception.__cause__, rt.errors.ServiceUnavailableError)
+                self.assertIsInstance(caught.exception.__cause__.__cause__, cause)
+                self.assertEqual(len(rt.producer.messages), 1)
+                rt.producer.drain.assert_awaited_once()
+                self.assertIsNone(rt.nats._producer)
                 self.assertEqual(rt.broker.entities[COMPONENT]["serviceComponentStatus"],
                                  "urn:ngsi-ld:ServiceComponentStatus:Failed")
                 self.assertEqual(rt.broker.entities[SECOND]["serviceComponentStatus"], RUNNING)
@@ -357,7 +402,6 @@ class HelmPatchFrontendTests(unittest.TestCase):
         self.assertIn(("/hlo_fe/services/{service_id}/component/{service_component}", frozenset({"PATCH"})), routes)
 
     def test_existing_put_guard_blocks_running_and_updating_without_scheduling(self):
-        from fastapi import BackgroundTasks
         for status in (RUNNING, UPDATING):
             with self.subTest(status=status):
                 for identity in (COMPONENT, SECOND, NATIVE):
@@ -368,6 +412,85 @@ class HelmPatchFrontendTests(unittest.TestCase):
                 self.assertEqual(tasks.tasks, [])
                 self.assertEqual(self.rt.broker.patches, [])
                 self.assertEqual(self.rt.producer.messages, [])
+
+
+class JetStreamConnectionTests(unittest.TestCase):
+    def test_concurrent_first_publications_share_connection_and_receive_distinct_acks(self):
+        with load_patch_runtime() as rt:
+            async def connect(**kwargs):
+                # Let the second publication start before the first connects.
+                await asyncio.sleep(0)
+                return OfflineNats()
+
+            async def publish_pair():
+                return await asyncio.gather(rt.nats._publish_async(SERVICE, 1),
+                                            rt.nats._publish_async(SERVICE, 1))
+
+            rt.connect.side_effect = connect
+            acks = rt.nats._run(publish_pair(), timeout=5)
+            rt.connect.assert_awaited_once()
+            self.assertEqual(acks, [PubAck(stream="HLO", seq=1), PubAck(stream="HLO", seq=2)])
+
+    def test_stream_lookup_failure_closes_uncached_connection_and_allows_retry(self):
+        with load_patch_runtime() as rt:
+            rt.producer.request = AsyncMock(side_effect=NatsTimeoutError())
+            rt.producer.close = AsyncMock()
+            with self.assertRaises(rt.errors.ServiceUnavailableError) as caught:
+                rt.nats.produce_message(SERVICE)
+            self.assertIsInstance(caught.exception.__cause__, NatsTimeoutError)
+            rt.producer.close.assert_awaited_once()
+            self.assertIsNone(rt.nats._producer)
+            retry = OfflineNats()
+            rt.connect.return_value = retry
+            rt.nats.produce_message(SERVICE)
+            self.assertEqual(len(retry.messages), 1)
+            self.assertEqual(rt.connect.await_count, 2)
+
+
+class AllocationPublicationTests(unittest.TestCase):
+    def check_allocation(self, method, *, timeout):
+        broker = MemoryBroker({} if method == "POST" else broker_fixture())
+        with load_patch_runtime(broker) as rt:
+            tasks = BackgroundTasks()
+            if method == "POST":
+                descriptor = (ROOT / "tests/fixtures/helm_service.yaml").read_text()
+                response = asyncio.run(rt.router.allocate_service(tasks, SERVICE, descriptor))
+                targets = {COMPONENT, SERVICE + ":Component:image-worker"}
+            else:
+                targets = {COMPONENT, SECOND, NATIVE}
+                broker.entities[SERVICE]["actionType"] = "FINISHED"
+                for identity in targets:
+                    broker.entities[identity]["serviceComponentStatus"] = "urn:ngsi-ld:ServiceComponentStatus:Finished"
+                response = asyncio.run(rt.router.re_allocate(tasks, SERVICE))
+
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.headers["location"], f"/hlo_fe/services/{SERVICE}")
+            self.assertEqual(len(tasks.tasks), 1)
+            rt.connect.assert_not_awaited()
+            if timeout:
+                rt.producer.publish_error = NatsTimeoutError()
+            asyncio.run(tasks())
+            self.assertEqual(broker.entities[COMPONENT]["containerType"], "HelmChart")
+            self.assertEqual(broker.entities[SERVICE]["actionType"], "FINISHED" if timeout else "DEPLOYING")
+            self.assertEqual(len(rt.producer.messages), 1)
+            wire = rt.producer.messages[0]["payload"]
+            self.assertEqual(rt.nats.front_end_pb2.HLODataAggregatorOutput.FromString(wire).service.id, SERVICE)
+
+            statuses = asyncio.run(rt.router.get_service_status(SERVICE))
+            expected = "urn:ngsi-ld:ServiceComponentStatus:" + ("Failed" if timeout else "Starting")
+            self.assertEqual({s["id"]: s["serviceComponentStatus"] for s in statuses},
+                             {identity: expected for identity in targets})
+            self.assertEqual(len(rt.producer.messages), 1)
+
+    def test_create_and_reallocate_publish_service_id_then_allow_status_polling(self):
+        for method in ("POST", "PUT"):
+            with self.subTest(method=method):
+                self.check_allocation(method, timeout=False)
+
+    def test_create_and_reallocate_mark_components_failed_on_ack_timeout(self):
+        for method in ("POST", "PUT"):
+            with self.subTest(method=method):
+                self.check_allocation(method, timeout=True)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Native PATCH preflight through real frontend models, persistence and publisher.
 
-The committed Helm fixture supplies the broker and confirming Kafka producer.
+The committed Helm fixture supplies the broker and offline NATS connection.
 Only external transport is mocked; both public handlers, native classification
 and the omission-aware merger run as production code.
 """
@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import yaml
+from nats.errors import NoServersError
 
 import test_helm_patch as helm
 
@@ -122,8 +123,8 @@ class NativePatchFrontendTests(unittest.TestCase):
                             self.assertEqual(rt.broker.entities[key], entity, key)
                     self.assertEqual([item[0] for item in rt.broker.patches], [identity])
                     self.assertEqual(len(rt.producer.messages), 1)
-                    message = rt.kafka.front_end_pb2.HLODataAggregatorOutput.FromString(
-                        rt.producer.messages[0]["value"])
+                    message = rt.nats.front_end_pb2.HLODataAggregatorOutput.FromString(
+                        rt.producer.messages[0]["payload"])
                     self.assertEqual(message.service.id, SERVICE)
 
     def test_legacy_missing_and_empty_types_use_actual_native_assignment(self):
@@ -299,6 +300,26 @@ class NativePatchFrontendTests(unittest.TestCase):
                 if key not in expected:
                     self.assertEqual(rt.broker.entities[key], value, key)
 
+    def test_mixed_patch_connection_failure_marks_only_changed_targets_failed(self):
+        with native_runtime() as rt:
+            before = copy.deepcopy(rt.broker.entities)
+            rt.connect.side_effect = NoServersError()
+            with self.assertRaises(rt.router.HTTPException) as caught:
+                invoke_service(rt, {
+                    "Web_Chart": helm.node_update(timeout=120),
+                    "native": native_update(before[DOCKER]["containerImage"]),
+                    "kubernetes-worker": native_update("busybox:1.36")})
+            self.assertEqual(caught.exception.status_code, 503)
+            self.assertIsInstance(caught.exception.__cause__.__cause__, NoServersError)
+            rt.connect.assert_awaited_once()
+            self.assertEqual(rt.producer.messages, [])
+            for identity in (helm.COMPONENT, KUBERNETES):
+                current = rt.broker.entities[identity]
+                self.assertEqual(current["serviceComponentStatus"], "urn:ngsi-ld:ServiceComponentStatus:Failed")
+                self.assertEqual(current["infrastructureElement"], before[identity]["infrastructureElement"])
+            for identity in (DOCKER, helm.SECOND, SERVICE):
+                self.assertEqual(rt.broker.entities[identity], before[identity])
+
     def test_invalid_final_target_in_mixed_request_prevents_every_write_and_publication(self):
         for final in (native_update(namespace="unsupported"),
                       native_update(cliArgs=[]),
@@ -356,6 +377,7 @@ class NativePatchFrontendTests(unittest.TestCase):
             self.assertEqual(rt.broker.entities, before)
             self.assertEqual(rt.broker.patches, [])
             self.assertEqual(rt.producer.messages, [])
+            rt.connect.assert_not_awaited()
 
     def test_noop_still_validates_later_targets_before_success(self):
         with native_runtime() as rt:
@@ -465,6 +487,8 @@ class NativePatchFrontendTests(unittest.TestCase):
                             current["serviceComponentStatus"] = helm.RUNNING
                         self.assertEqual(len(rt.broker.patches), 2)
                         self.assertEqual(len(rt.producer.messages), 2)
+                        rt.connect.assert_awaited_once()
+                        self.assertEqual(rt.producer.messages[0], rt.producer.messages[1])
 
     def test_malformed_persisted_native_environment_is_rejected_before_env_edit(self):
         for endpoint in ("service", "component"):

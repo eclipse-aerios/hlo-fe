@@ -1,6 +1,6 @@
 """Real TOSCA-to-broker placement regressions across the sibling HLO checkouts.
 
-Only Orion/Kafka boundaries are mocked. Separate processes isolate generated
+Only Orion and messaging boundaries are mocked. Separate processes isolate generated
 protobuf packages while retaining the production parser, generators, aggregator
 and first-candidate allocator.
 """
@@ -13,6 +13,8 @@ import textwrap
 import unittest
 
 import yaml
+
+from test_helm_pipeline import AGGREGATOR_SETUP, ALLOCATOR_SETUP
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,11 +51,10 @@ print(json.dumps(dict(parsed_properties=node_filter.properties,
 """
 
 
-AGGREGATOR = """
+AGGREGATOR = AGGREGATOR_SETUP + """
 import copy
 import re
 from unittest.mock import Mock, patch
-import test_helm_deployment as da
 payload = json.load(sys.stdin)
 broker = payload['broker']
 discoverable = []
@@ -92,14 +93,12 @@ with patch.object(da.NGSI, 'CBClient', return_value=client), patch.object(da.NGS
                    candidates=None if requirements is None else
                        [ie.id for ie in requirements[0].infrastructure_element_candidates],
                    wire=None if requirements is None else
-                       da.KAFKA.create_hloallocator_output(requirements).SerializeToString().hex())
+                       serializer.create_hloallocator_output(requirements).SerializeToString().hex())
 print(json.dumps(payload))
 """
 
 
-ALLOCATOR = """
-from unittest.mock import patch
-import test_helm_allocation as alloc
+ALLOCATOR = ALLOCATOR_SETUP + """
 payload = json.load(sys.stdin)
 message = alloc.ALLOCATOR.HLOAllocatorInput.FromString(bytes.fromhex(payload['wire']))
 with patch.object(alloc.OUTPUT, 'CBClient') as client:

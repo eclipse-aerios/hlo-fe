@@ -1,3 +1,14 @@
+# Copyright (c) 2024 Contributors to the Eclipse Foundation
+#
+# See the NOTICE file(s) distributed with this work for additional
+# information regarding copyright ownership.
+#
+# This program and the accompanying materials are made available under
+# the terms of the Apache License, Version 2.0, which is available at
+# https://www.apache.org/licenses/LICENSE-2.0
+#
+# SPDX-License-Identifier: Apache-2.0
+
 '''
   HLO-FE endpoints
   aerOS REST API for aerOS Service LCM
@@ -10,7 +21,7 @@ from fastapi.responses import JSONResponse
 import yaml
 from app.app_models.tosca_models import ServiceNotFound, validate_tosca,\
     TOSCA_YAML_EXAMPLE, TOSCA_EXAMPLE, validate_tosca_update
-from app.api_clients import kafka_client
+from app.api_clients import nats_client
 from app.api_clients.cb_client import CBClient
 from app.services import continuum
 from app.utils.log import get_app_logger
@@ -18,7 +29,7 @@ from app.utils import errors
 from app.app_models.aeros_continuum import ServiceComponentStatusEnum, ServiceStatusResponse
 import app.services.aerOS_contrinuum_generator as aeros_json_generator
 import app.services.aeros_ngsild as aeros_ngsild
-from app.app_models.aeros_continuum import ServiceActionTypeEnum, ServiceComponentStatus
+from app.app_models.aeros_continuum import ServiceActionTypeEnum
 
 logger = get_app_logger()
 
@@ -114,7 +125,7 @@ def run_allocate_service(service_id: str, tosca_obj: Any) -> None:
     Async pipeline executed after returning 202:
       1) Generate NGSI-LD entities
       2) Push to Orion-LD
-      3) Publish Kafka message (ESSENTIAL)
+      3) Publish NATS message (ESSENTIAL)
     On any failure: rollback to FAILED.
     """
     logger.info("Starting allocation pipeline for service %s", service_id)
@@ -137,8 +148,8 @@ def run_allocate_service(service_id: str, tosca_obj: Any) -> None:
                 "Failed to create all entities in broker")
         logger.info("Entities created for service %s", service_id)
 
-        # (c) Kafka (essential)
-        kafka_client.produce_message(service_id=service_id)
+        # (c) NATS (essential)
+        nats_client.produce_message(service_id=service_id)
         logger.info("Allocation pipeline started for service %s", service_id)
 
     except errors.aeriosError as ex:
@@ -218,7 +229,7 @@ async def allocate_service(
     service_id: str,
     tosca_yaml: str = Body(...,
                            media_type="application/x-yaml",
-                           example=TOSCA_EXAMPLE),
+                           examples=[TOSCA_EXAMPLE]),
 ):
     """
     Initiate service allocation across domains (asynchronous).
@@ -421,9 +432,9 @@ def run_re_allocate_service(service_id: str) -> None:
     Background re-allocation worker.
 
     Policy:
-      - Kafka is essential: if Kafka publish fails -> rollback FAILED.
+      - NATS is essential: if NATS publish fails -> rollback FAILED.
       - If service is already RUNNING/STARTING -> noop (do not reset).
-      - Otherwise reset component statuses and service deploying state, then publish Kafka.
+      - Otherwise reset component statuses and service deploying state, then publish NATS.
     """
     try:
         # Defensive: if service disappeared, rollback doesn't help much, but log and exit.
@@ -452,8 +463,8 @@ def run_re_allocate_service(service_id: str) -> None:
         continuum.reset_service_component_starting(entity_id=service_id)
         continuum.reset_service_deploying(entity_id=service_id)
 
-        # Kafka publish (essential)
-        kafka_client.produce_message(service_id=service_id)
+        # NATS publish (essential)
+        nats_client.produce_message(service_id=service_id)
         logger.info("Re-allocation pipeline started for service %s",
                     service_id)
 
@@ -503,7 +514,7 @@ async def change_service_allocation_paramters(service_id: str,
                                               tosca_yaml: str = Body(
                                                   ...,
                                                   media_type="application/x-yaml",
-                                                  example=TOSCA_YAML_EXAMPLE),
+                                                  examples=[TOSCA_YAML_EXAMPLE]),
                                               to_delete: str | None = Query(None)):
     """Update only the existing workload components included in a TOSCA service."""
     return await _patch_helm_descriptor(service_id, tosca_yaml, to_delete)
@@ -514,7 +525,7 @@ async def change_service_allocation_paramters(service_id: str,
                          400: {"description": "Invalid Helm update"},
                          404: {"description": "Service or component not found"},
                          409: {"description": "Component is not ready for update"},
-                         503: {"description": "Broker or Kafka unavailable"}})
+                         503: {"description": "Broker or NATS unavailable"}})
 async def update_service_component(service_id: str, service_component: str,
                                    tosca_yaml: str = Body(..., media_type="application/x-yaml"),
                                    to_delete: str | None = Query(None)):
@@ -581,7 +592,7 @@ def _patch_workload_backend(existing, client, assigned):
 
 
 def _initiate_helm_update(service_id, nodes, service_overlay=None):
-    """Validate all targets, persist their updates, then confirm Kafka delivery."""
+    """Validate all targets, persist their updates, then confirm JetStream delivery."""
     continuum.check_service_exists(service_id=service_id)
     busy = {ServiceComponentStatusEnum.STARTING, ServiceComponentStatusEnum.LOCATING,
             ServiceComponentStatusEnum.MIGRATING, ServiceComponentStatusEnum.OVERLOAD,
@@ -643,9 +654,9 @@ def _initiate_helm_update(service_id, nodes, service_overlay=None):
         for component_id, changes in updates.items():
             attempted.append(component_id)
             writer.update_service_component_entity(component_id, changes)
-        kafka_client.produce_message(service_id=service_id)
+        nats_client.produce_message(service_id=service_id)
     except Exception:
-        # Broker writes and Kafka are not transactional. Mark only attempted
+        # Broker writes and NATS publication are not transactional. Mark only attempted
         # targets failed, preserving their assignments and all unrelated nodes.
         for component_id in attempted:
             try:
@@ -657,7 +668,7 @@ def _initiate_helm_update(service_id, nodes, service_overlay=None):
 
 def revert_deallocate_intent(service_id: str) -> None:
     """
-    Roll back deallocation *intent* after Kafka failure.
+    Roll back deallocation *intent* after NATS failure.
 
     Goal:
       - if service actionType is DESTROYING: revert to DEPLOYED
@@ -689,11 +700,11 @@ def revert_deallocate_intent(service_id: str) -> None:
                     scomponent_id, _http_status_for_app_error(ex))
                 continue
 
-            if st == ServiceComponentStatus.REMOVING:
+            if st == ServiceComponentStatusEnum.REMOVING:
                 try:
                     continuum.set_service_component_status(
                         scomponent_id=scomponent_id,
-                        scomponent_status=ServiceComponentStatus.RUNNING,
+                        scomponent_status=ServiceComponentStatusEnum.RUNNING,
                     )
                 except errors.aeriosError as ex:
                     logger.error("Failed reverting %s to RUNNING; error: %s",
@@ -745,7 +756,7 @@ def revert_deallocate_intent(service_id: str) -> None:
             "Conflict - Service cannot be deallocated in current state"
         },
         503: {
-            "description": "Upstream dependency unavailable (broker/Kafka)"
+            "description": "Upstream dependency unavailable (broker/NATS)"
         },
         500: {
             "description": "Internal server error"
@@ -825,28 +836,28 @@ async def deallocate_service(service_id: str, force: bool = Query(False)):
         raise HTTPException(status_code=500,
                             detail="Failed to initiate deallocation") from ex
 
-    # 4) Kafka is essential: if it fails, revert deallocation intent
+    # 4) NATS is essential: if it fails, revert deallocation intent
     try:
-        kafka_client.produce_message(service_id=service_id)
+        nats_client.produce_message(service_id=service_id)
     except errors.aeriosError as ex:
         logger.error(
-            "Kafka publish failed during deallocation for %s",
+            "NATS publish failed during deallocation for %s",
             service_id,
         )
         revert_deallocate_intent(service_id)
         raise HTTPException(
             status_code=503,
-            detail=f"Kafka failure, deallocation not initiated: {ex}",
+            detail=f"NATS failure, deallocation not initiated: {ex}",
         ) from ex
     except Exception as ex:
         logger.error(
-            "Unexpected Kafka publish failure during deallocation for %s",
+            "Unexpected NATS publish failure during deallocation for %s",
             service_id,
         )
         revert_deallocate_intent(service_id)
         raise HTTPException(
             status_code=500,
-            detail=f"Unexpected Kafka error, deallocation not initiated: {ex}",
+            detail=f"Unexpected NATS error, deallocation not initiated: {ex}",
         ) from ex
 
     # 5) 202 + Location

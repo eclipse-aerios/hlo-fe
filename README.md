@@ -25,7 +25,7 @@ For development,
    * test APIs using the FastAPI swagger page, example Tosca included 
    ![HLO-FE-EP swagger](hlo-fe-yaml-example.png) 
    * or test APIs using POSTMAN collection included (HLO-FE-Engine.postman_collection.json)
-   * for testing APIs either connect with MVP RedPanda broker or disable broker registration and message publishing
+   * for testing APIs either connect with a NATS JetStream server (`BOOTSTRAP_SERVERS`, e.g. `docker run -p 4222:4222 nats:2.11.4 -js`) or disable broker registration and message publishing
 
 
 ## Installation
@@ -79,6 +79,5 @@ Licensed under the Apache License, Version 2.0 (the "License"); you may not use 
     http://www.apache.org/licenses/LICENSE-2.0
 
 Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.
-
 
 

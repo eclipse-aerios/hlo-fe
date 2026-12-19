@@ -4,6 +4,8 @@ import copy
 import unittest
 from unittest.mock import patch
 
+from nats.errors import TimeoutError as NatsTimeoutError
+
 from test_helm_patch import (
     COMPONENT, NATIVE, SECOND, SERVICE, UPDATING, MemoryBroker,
     broker_fixture, load_patch_runtime,
@@ -37,7 +39,7 @@ class HelmDeleteGuardTests(unittest.TestCase):
             self.assertIn("UPDATING", caught.exception.detail)
             self.assertEqual(broker.entities, before)
             self.assertEqual(broker.patches, [])
-            # No work reaches Kafka, so neither an update nor a removal can
+            # No work reaches JetStream, so neither an update nor a removal can
             # start in the mocked downstream pipeline for this DELETE.
             self.assertEqual(rt.producer.messages, [])
 
@@ -97,9 +99,22 @@ class HelmDeleteGuardTests(unittest.TestCase):
             for identity in (COMPONENT, SECOND, NATIVE):
                 self.assertEqual(rt.broker.entities[identity]["serviceComponentStatus"], REMOVING)
             self.assertEqual(len(rt.producer.messages), 1)
-            message = rt.kafka.front_end_pb2.HLODataAggregatorOutput.FromString(
-                rt.producer.messages[0]["value"])
+            message = rt.nats.front_end_pb2.HLODataAggregatorOutput.FromString(
+                rt.producer.messages[0]["payload"])
             self.assertEqual(message.service.id, SERVICE)
+
+    def test_delete_ack_timeout_reverts_only_deallocation_intent(self):
+        with load_patch_runtime() as rt:
+            rt.broker.entities[SECOND]["serviceComponentStatus"] = FAILED
+            before = copy.deepcopy(rt.broker.entities)
+            rt.producer.publish_error = NatsTimeoutError()
+            with self.assertRaises(rt.router.HTTPException) as caught:
+                asyncio.run(rt.router.deallocate_service(SERVICE, force=False))
+            self.assertEqual(caught.exception.status_code, 503)
+            self.assertIsInstance(caught.exception.__cause__, rt.errors.ServiceUnavailableError)
+            self.assertEqual(len(rt.producer.messages), 1)
+            self.assertEqual(rt.broker.entities, before)
+            self.assertNotIn(SECOND, [identity for identity, _ in rt.broker.patches])
 
     def test_forced_delete_retains_existing_non_updating_status_rules(self):
         with load_patch_runtime() as rt:

@@ -42,10 +42,17 @@ print(json.dumps(broker))
 """
 
 
-AGGREGATOR = """
+# The sibling Helm test loader exposes its real protobuf serializer under
+# the transport name. Older checkouts still export it as KAFKA.
+AGGREGATOR_SETUP = """
+import test_helm_deployment as da
+serializer = da.NATS if hasattr(da, 'NATS') else da.KAFKA
+"""
+
+
+AGGREGATOR = AGGREGATOR_SETUP + """
 import copy
 from unittest.mock import Mock, patch
-import test_helm_deployment as da
 broker = json.load(sys.stdin)
 for name, technology in [('k8s-first', 'Kubernetes'), ('k8s-second', 'Kubernetes'), ('docker-worker', 'Docker')]:
     ie = da.candidate(name, technology).model_dump()
@@ -63,14 +70,27 @@ client.query_entities.side_effect = lambda *args, **kwargs: [copy.deepcopy(e) fo
 with patch.object(da.NGSI, 'CBClient', return_value=client):
     requirements = da.NGSI.create_hlo_allocator_py('urn:ngsi-ld:Service:helm-fixture')
 assert requirements is not None
-wire = da.KAFKA.create_hloallocator_output(requirements).SerializeToString().hex()
+wire = serializer.create_hloallocator_output(requirements).SerializeToString().hex()
 print(json.dumps(dict(broker=broker, wire=wire)))
 """
 
 
-ALLOCATOR = """
+# The allocator fixture imports a legacy reader using the protobuf 3 API.
+# Limit compatibility to its import in the child process, using the same
+# descriptor and real protobuf 7 message class.
+ALLOCATOR_SETUP = """
+from google.protobuf import message_factory
 from unittest.mock import patch
-import test_helm_allocation as alloc
+if hasattr(message_factory.MessageFactory, 'GetPrototype'):
+    import test_helm_allocation as alloc
+else:
+    with patch.object(message_factory.MessageFactory, 'GetPrototype',
+                      staticmethod(message_factory.GetMessageClass), create=True):
+        import test_helm_allocation as alloc
+"""
+
+
+ALLOCATOR = ALLOCATOR_SETUP + """
 payload = json.load(sys.stdin)
 message = alloc.ALLOCATOR.HLOAllocatorInput.FromString(bytes.fromhex(payload['wire']))
 with patch.object(alloc.OUTPUT, 'CBClient') as client:
@@ -81,11 +101,22 @@ print(json.dumps(payload))
 """
 
 
-DEPLOYMENT = """
-import asyncio
-from unittest.mock import patch
-import yaml
+# The sibling Deployment Engine still imports its old consumer at module
+# load. These subprocesses supply serialized inputs directly to its planner.
+DEPLOYMENT_SETUP = """
+from types import ModuleType
+from unittest.mock import Mock, patch
+consumer_module = ModuleType('confluent_kafka')
+consumer_module.Consumer = Mock(side_effect=AssertionError('Unexpected live consumer'))
+consumer_module.KafkaException = type('KafkaException', (Exception,), {})
+sys.modules[consumer_module.__name__] = consumer_module
 import test_helm_deployment as de
+"""
+
+
+DEPLOYMENT = DEPLOYMENT_SETUP + """
+import asyncio
+import yaml
 payload = json.load(sys.stdin)
 broker = payload['broker']
 result = []
