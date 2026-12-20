@@ -36,7 +36,7 @@ from nats.aio.client import Client as NatsClient
 from nats.errors import Error as NatsError
 from nats.js import JetStreamContext
 from nats.js.api import RetentionPolicy, StorageType, StreamConfig
-from nats.js.errors import NotFoundError
+from nats.js.errors import APIError, NoStreamResponseError, NotFoundError
 
 from app.config import PRODUCER_TOPIC, producer_config
 from app.utils.log import get_app_logger
@@ -192,7 +192,7 @@ async def _get_producer_async() -> NatsClient:
                         producer_config['bootstrap.servers'])
         except Exception as ex:
             _producer = None
-            raise errors.ServiceUnavailableError(
+            raise PublicationRejected(
                 f"Failed to initialize NATS producer: {ex}") from ex
 
         return _producer
@@ -254,12 +254,17 @@ def nats_ping(timeout: float = 5.0) -> None:
             f"NATS broker unavailable: {ex}") from ex
 
 
+class PublicationRejected(errors.ServiceUnavailableError):
+    """Setup failed before send, or JetStream explicitly rejected the request."""
+
+
 async def _publish_async(service_id: str, timeout: float):
     nc = await _get_producer_async()
-    js = nc.jetstream(timeout=timeout)
-
-    protobuf_msg = serialize_to_bytes(
-        create_fe2data_output(service_id=service_id))
+    try:
+        js = nc.jetstream(timeout=timeout)
+        protobuf_msg = serialize_to_bytes(create_fe2data_output(service_id=service_id))
+    except Exception as ex:
+        raise PublicationRejected(str(ex)) from ex
     logger.debug(
         "NATS protobuf payload prepared for service %s (%d bytes)",
         service_id,
@@ -284,6 +289,9 @@ def produce_message(service_id: str, timeout: float = 10.0) -> None:
         ack = _run(_publish_async(service_id, timeout), timeout + 1)
     except errors.aeriosError:
         raise
+    except (APIError, NoStreamResponseError) as ex:
+        reset_producer()
+        raise PublicationRejected(f"NATS publish rejected: {ex}") from ex
     except (NatsError, asyncio.TimeoutError, FutureTimeoutError,
             OSError) as ex:
         reset_producer()

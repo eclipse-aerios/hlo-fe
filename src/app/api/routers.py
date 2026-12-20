@@ -666,60 +666,6 @@ def _initiate_helm_update(service_id, nodes, service_overlay=None):
         raise
 
 
-def revert_deallocate_intent(service_id: str) -> None:
-    """
-    Roll back deallocation *intent* after NATS failure.
-
-    Goal:
-      - if service actionType is DESTROYING: revert to DEPLOYED
-      - revert only components currently REMOVING back to RUNNING
-        (do not overwrite FAILED/OVERLOAD/etc.)
-
-    Best-effort. Does not raise.
-    """
-    try:
-        a = continuum.get_service_action_type(service_id)
-    except errors.aeriosError as ex:
-        logger.error(
-            "Failed reading actionType for %s; skipping revert, error: %s",
-            service_id, _http_status_for_app_error(ex))
-        return
-
-    if a != ServiceActionTypeEnum.DESTROYING:
-        # Do not revert if we are not in deallocation intent
-        return
-
-    try:
-        for scomponent_id in continuum.get_service_components_list(service_id):
-            try:
-                st = continuum.get_service_component_status(
-                    service_component_id=scomponent_id)
-            except errors.aeriosError as ex:
-                logger.error(
-                    "Failed reading component status for %s; error: %s",
-                    scomponent_id, _http_status_for_app_error(ex))
-                continue
-
-            if st == ServiceComponentStatusEnum.REMOVING:
-                try:
-                    continuum.set_service_component_status(
-                        scomponent_id=scomponent_id,
-                        scomponent_status=ServiceComponentStatusEnum.RUNNING,
-                    )
-                except errors.aeriosError as ex:
-                    logger.error("Failed reverting %s to RUNNING; error: %s",
-                                 scomponent_id, _http_status_for_app_error(ex))
-    except errors.aeriosError as ex:
-        logger.error("Failed reverting component statuses for %s; error: %s",
-                     service_id, _http_status_for_app_error(ex))
-
-    try:
-        continuum.set_service_deployed(service_id)
-    except errors.aeriosError as ex:
-        logger.error("Failed reverting service actionType for %s; error: %s",
-                     service_id, _http_status_for_app_error(ex))
-
-
 # -------------------------------------------------------------------
 # DELETE endpoint (async orchestration trigger, polling via GET)
 # -------------------------------------------------------------------
@@ -820,45 +766,34 @@ async def deallocate_service(service_id: str, force: bool = Query(False)):
             resp.headers["Retry-After"] = "2"
             return resp
 
-    # 3) Mutate broker state to reflect deallocation intent
-        ok, set_reason = continuum.set_service_components_removing(
-            entity_id=service_id, force=force)
-        if not ok and not force:
-            raise HTTPException(status_code=409, detail=set_reason)
-
-        # Set service actionType=DESTROYING so pollers see intent immediately
-        continuum.set_service_destroying(service_id)
+        changes = continuum.plan_component_removal(service_id, force)
     except errors.aeriosError as ex:
-        raise HTTPException(status_code=_http_status_for_app_error(ex),
-                            detail=str(ex)) from ex
-    except Exception as ex:
-        logger.error("Failed to set deallocation intent for %s", service_id)
-        raise HTTPException(status_code=500,
-                            detail="Failed to initiate deallocation") from ex
+        raise HTTPException(status_code=_http_status_for_app_error(ex), detail=str(ex)) from ex
 
-    # 4) NATS is essential: if it fails, revert deallocation intent
+    intent = continuum.DeleteIntent()
     try:
-        nats_client.produce_message(service_id=service_id)
-    except errors.aeriosError as ex:
-        logger.error(
-            "NATS publish failed during deallocation for %s",
-            service_id,
-        )
-        revert_deallocate_intent(service_id)
-        raise HTTPException(
-            status_code=503,
-            detail=f"NATS failure, deallocation not initiated: {ex}",
-        ) from ex
+        for component_id, previous in changes.items():
+            intent.write(component_id, previous, ServiceComponentStatusEnum.REMOVING,
+                         continuum.get_service_component_status, continuum.set_service_component_status)
+        intent.write(service_id, a, ServiceActionTypeEnum.DESTROYING,
+                     continuum.get_service_action_type, continuum.set_service_action_type)
+        try:
+            nats_client.produce_message(service_id=service_id)
+        except nats_client.PublicationRejected:
+            raise
+        except Exception as ex:
+            logger.exception("Unconfirmed DELETE publication for %s", service_id)
+            raise HTTPException(status_code=503, detail="DELETE handoff unresolved; "
+                                "NATS may have stored the message. Intent retained.") from ex
+    except HTTPException:
+        raise
     except Exception as ex:
-        logger.error(
-            "Unexpected NATS publish failure during deallocation for %s",
-            service_id,
-        )
-        revert_deallocate_intent(service_id)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unexpected NATS error, deallocation not initiated: {ex}",
-        ) from ex
+        unresolved = intent.compensate()
+        if unresolved:
+            logger.exception("Unresolved DELETE intent for %s: %s", service_id, unresolved)
+            raise HTTPException(status_code=503, detail="DELETE compensation unresolved for "
+                                + ", ".join(unresolved)) from ex
+        raise HTTPException(status_code=_http_status_for_app_error(ex), detail=str(ex)) from ex
 
     # 5) 202 + Location
     resp = JSONResponse(

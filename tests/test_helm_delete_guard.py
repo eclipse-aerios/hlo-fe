@@ -7,11 +7,12 @@ from unittest.mock import patch
 from nats.errors import TimeoutError as NatsTimeoutError
 
 from test_helm_patch import (
-    COMPONENT, NATIVE, SECOND, SERVICE, UPDATING, MemoryBroker,
+    COMPONENT, NATIVE, RUNNING, SECOND, SERVICE, UPDATING, MemoryBroker,
     broker_fixture, load_patch_runtime,
 )
 
 
+FINISHED = "urn:ngsi-ld:ServiceComponentStatus:Finished"
 REMOVING = "urn:ngsi-ld:ServiceComponentStatus:Removing"
 FAILED = "urn:ngsi-ld:ServiceComponentStatus:Failed"
 STARTING = "urn:ngsi-ld:ServiceComponentStatus:Starting"
@@ -66,7 +67,7 @@ class HelmDeleteGuardTests(unittest.TestCase):
                 rt.broker.entities[NATIVE]["serviceComponentStatus"] = UPDATING
                 before = copy.deepcopy(rt.broker.entities)
                 with self.assertRaises(rt.errors.ConflictError):
-                    rt.continuum.set_service_components_removing(SERVICE, force=force)
+                    rt.continuum.plan_component_removal(SERVICE, force=force)
                 self.assertEqual(rt.broker.entities, before)
                 self.assertEqual(rt.broker.patches, [])
                 self.assertEqual(rt.producer.messages, [])
@@ -103,7 +104,7 @@ class HelmDeleteGuardTests(unittest.TestCase):
                 rt.producer.messages[0]["payload"])
             self.assertEqual(message.service.id, SERVICE)
 
-    def test_delete_ack_timeout_reverts_only_deallocation_intent(self):
+    def test_delete_ack_timeout_retains_prepared_intent(self):
         with load_patch_runtime() as rt:
             rt.broker.entities[SECOND]["serviceComponentStatus"] = FAILED
             before = copy.deepcopy(rt.broker.entities)
@@ -113,6 +114,10 @@ class HelmDeleteGuardTests(unittest.TestCase):
             self.assertEqual(caught.exception.status_code, 503)
             self.assertIsInstance(caught.exception.__cause__, rt.errors.ServiceUnavailableError)
             self.assertEqual(len(rt.producer.messages), 1)
+            self.assertIn("handoff unresolved", caught.exception.detail)
+            before[SERVICE]["actionType"] = "DESTROYING"
+            for identity in (COMPONENT, NATIVE):
+                before[identity]["serviceComponentStatus"] = REMOVING
             self.assertEqual(rt.broker.entities, before)
             self.assertNotIn(SECOND, [identity for identity, _ in rt.broker.patches])
 
@@ -129,6 +134,97 @@ class HelmDeleteGuardTests(unittest.TestCase):
             # Existing forced behavior leaves other blocked states untouched.
             self.assertEqual(rt.broker.entities[NATIVE]["serviceComponentStatus"], OVERLOAD)
             self.assertEqual(len(rt.producer.messages), 1)
+
+    def test_finished_component_on_later_page_rejects_complete_batch(self):
+        with load_patch_runtime() as rt:
+            rt.broker.entities[SECOND]["serviceComponentStatus"] = FINISHED
+            before = copy.deepcopy(rt.broker.entities)
+            query = rt.broker.query_entities
+
+            def page(params):
+                offset = params["offset"]
+                return query(params)[offset:offset + params["limit"]]
+
+            with patch.object(rt.continuum, "MAX_LIMIT", 1), patch.object(
+                    rt.broker, "query_entities", side_effect=page):
+                with self.assertRaises(rt.router.HTTPException) as caught:
+                    asyncio.run(rt.router.deallocate_service(SERVICE, force=False))
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertIn(SECOND, caught.exception.detail)
+            self.assertEqual(rt.broker.entities, before)
+            self.assertEqual(rt.broker.patches, [])
+            self.assertEqual(rt.producer.messages, [])
+
+    def test_component_and_parent_persistence_failures(self):
+        for failed in (COMPONENT, SECOND, SERVICE):
+            for applied_before_timeout in (True, False):
+                with self.subTest(failed=failed, applied=applied_before_timeout), load_patch_runtime() as rt:
+                    rt.broker.entities[COMPONENT]["serviceComponentStatus"] = FAILED
+                    rt.broker.entities[SECOND]["serviceComponentStatus"] = STARTING
+                    rt.broker.entities[NATIVE]["serviceComponentStatus"] = REMOVING
+                    before = copy.deepcopy(rt.broker.entities)
+                    persist = rt.broker.patch_entity
+                    attempted = []
+
+                    def write(entity_id, upd_object):
+                        if entity_id == failed and failed not in attempted:
+                            attempted.append(entity_id)
+                            if applied_before_timeout:
+                                persist(entity_id, upd_object)
+                                raise rt.errors.ServiceUnavailableError("response lost")
+                            return 207
+                        return persist(entity_id, upd_object)
+
+                    with patch.object(rt.broker, "patch_entity", side_effect=write):
+                        with self.assertRaises(rt.router.HTTPException) as caught:
+                            asyncio.run(rt.router.deallocate_service(SERVICE, force=True))
+                    self.assertEqual(attempted, [failed])
+                    self.assertEqual(caught.exception.status_code, 503)
+                    self.assertEqual(rt.broker.entities, before)
+                    self.assertNotIn(NATIVE, [key for key, _ in rt.broker.patches])
+                    self.assertEqual(rt.producer.messages, [])
+
+    def test_confirmed_jetstream_rejection_restores_exact_original_values(self):
+        with load_patch_runtime() as rt:
+            rt.broker.entities[SERVICE]["actionType"] = "FINISHED"
+            rt.broker.entities[COMPONENT]["serviceComponentStatus"] = FAILED
+            rt.broker.entities[SECOND]["serviceComponentStatus"] = STARTING
+            rt.broker.entities[NATIVE]["serviceComponentStatus"] = FINISHED
+            before = copy.deepcopy(rt.broker.entities)
+            rt.producer.publish_error = {"code": 400, "description": "rejected"}
+            with self.assertRaises(rt.router.HTTPException) as caught:
+                asyncio.run(rt.router.deallocate_service(SERVICE, force=True))
+            self.assertEqual(caught.exception.status_code, 503)
+            self.assertIsInstance(caught.exception.__cause__, rt.nats.PublicationRejected)
+            self.assertEqual(len(rt.producer.messages), 1)
+            self.assertEqual(rt.broker.entities, before)
+            self.assertNotIn(NATIVE, [key for key, _ in rt.broker.patches])
+
+    def test_unresolved_compensation_preserves_concurrent_terminal_states(self):
+        with load_patch_runtime() as rt:
+            persist = rt.broker.patch_entity
+
+            def reject(service_id):
+                rt.broker.entities[COMPONENT]["serviceComponentStatus"] = FAILED
+                rt.broker.entities[SECOND]["serviceComponentStatus"] = FINISHED
+                raise rt.nats.PublicationRejected("rejected")
+
+            def write(entity_id, upd_object):
+                if upd_object.get("serviceComponentStatus", {}).get("object") == RUNNING:
+                    return 207
+                return persist(entity_id, upd_object)
+
+            with patch.object(rt.nats, "produce_message", side_effect=reject) as publish, patch.object(
+                    rt.broker, "patch_entity", side_effect=write):
+                with self.assertRaises(rt.router.HTTPException) as caught:
+                    asyncio.run(rt.router.deallocate_service(SERVICE, force=False))
+            publish.assert_called_once_with(service_id=SERVICE)
+            self.assertEqual(caught.exception.status_code, 503)
+            self.assertIn("compensation unresolved", caught.exception.detail)
+            self.assertEqual(rt.broker.entities[COMPONENT]["serviceComponentStatus"], FAILED)
+            self.assertEqual(rt.broker.entities[SECOND]["serviceComponentStatus"], FINISHED)
+            self.assertEqual(rt.broker.entities[NATIVE]["serviceComponentStatus"], REMOVING)
+            self.assertEqual(rt.broker.entities[SERVICE]["actionType"], "DESTROYING")
 
     def test_already_destroying_without_updating_remains_idempotent(self):
         with load_patch_runtime() as rt:

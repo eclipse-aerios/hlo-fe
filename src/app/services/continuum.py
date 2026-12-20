@@ -164,7 +164,7 @@ def set_service_component_status(scomponent_id, scomponent_status: str):
             "object": scomponent_status
         }
     }
-    cb_client.patch_entity(entity_id=scomponent_id, upd_object=data)
+    return cb_client.patch_entity(entity_id=scomponent_id, upd_object=data)
 
 
 def set_service_component_ie(service_id, scomponent_id, allocated_ie_id: str):
@@ -243,75 +243,78 @@ def reset_service_component_starting(
                                          scomponent_status=status.STARTING)
 
 
-def set_service_components_removing(entity_id: str,
-                                    force: bool = False) -> Tuple[bool, str]:
-    """
-    Set service components to REMOVING if they are in a deallocatable state.
-
-    UPDATING blocks both normal and forced removal before any status writes.
-
-    Default behavior (force=False):
-      - RUNNING (NOT_INCL.:  STARTING / OVERLOAD) -> REMOVING
-      - FAILED stays FAILED (do not lie)
-      - REMOVING stays REMOVING (idempotent)
-      - other states block the operation
-
-    Returns (ok, reason).
-    """
-    cb_client = CBClient()
-    service_components_list_json = cb_client.query_entities(
-        params={
-            "type": "ServiceComponent",
-            "format": "simplified",
-            "q": f'service=="{entity_id}"',
+def _delete_components(service_id):
+    client = CBClient()
+    components = []
+    while True:
+        page = client.query_entities(params={
+            "type": "ServiceComponent", "format": "simplified",
+            "q": f'service=="{service_id}"', "limit": MAX_LIMIT, "offset": len(components),
         })
+        components.extend(page)
+        if len(page) < MAX_LIMIT:
+            return components
 
-    service_components = [
-        aeros_C.ServiceComponent(**item)
-        for item in service_components_list_json
-    ]
 
-    if not service_components:
-        return False, "No service components found"
-
-    # Check the whole snapshot before marking any component REMOVING. A forced
-    # DELETE must not cancel an update or publish an update as deletion work.
-    if any(sc.serviceComponentStatus == status.UPDATING
-           for sc in service_components):
+def plan_component_removal(service_id, force=False):
+    """Validate a fresh, complete snapshot before returning any writes."""
+    components = _delete_components(service_id)
+    if any(sc["serviceComponentStatus"] == status.UPDATING for sc in components):
         raise errors.ConflictError(
             "Service has UPDATING components; retry deletion after the update completes")
+    if not components and not force:
+        raise errors.ConflictError("No service components found")
 
-    blocked: List[str] = []
+    changes = {}
+    blocked = []
+    for component in components:
+        identity = component["id"]
+        previous = component["serviceComponentStatus"]
+        if previous == status.RUNNING or (force and previous in (status.FAILED, status.STARTING)):
+            changes[identity] = previous
+        elif not force and previous not in (status.FAILED, status.STARTING, status.REMOVING):
+            blocked.append(f"{identity}={previous}")
+    if blocked:
+        raise errors.ConflictError("Some components are not deallocatable: " + ", ".join(blocked))
+    return changes
 
-    for sc in service_components:
-        sc_state = sc.serviceComponentStatus
 
-        if sc_state in (
-                status.RUNNING):  # , status.STARTING, status.OVERLOAD):
-            set_service_component_status(scomponent_id=sc.id,
-                                         scomponent_status=status.REMOVING)
+class DeleteIntent:
+    """Request-local record of component and service writes, in application order."""
 
-        elif sc_state in (status.FAILED, status.STARTING):
-            if force:
-                # Optional: if you want force delete to also "remove" FAILED components
-                set_service_component_status(scomponent_id=sc.id,
-                                             scomponent_status=status.REMOVING)
-            else:
-                # Keep FAILED, STARTING as-is
-                continue
+    def __init__(self):
+        self.applied = []
+        self.unconfirmed = None
 
-        elif sc_state == status.REMOVING:
-            # Idempotent delete: already in progress
-            continue
+    def write(self, identity, previous, intended, read, write):
+        entry = (identity, previous, intended, read, write)
+        self.unconfirmed = entry
+        self._persist(write, identity, intended)
+        self.applied.append(entry)
+        self.unconfirmed = None
 
-        else:
-            blocked.append(f"{sc.id}={sc_state}")
+    @staticmethod
+    def _persist(write, identity, value):
+        code = write(identity, value)
+        if code != 204:
+            raise errors.ServiceUnavailableError(f"Unconfirmed DELETE intent write for {identity} (HTTP {code})")
 
-    if blocked and not force:
-        return False, "Some components are not deallocatable: " + ", ".join(
-            blocked)
-
-    return True, "OK"
+    def compensate(self):
+        unresolved = []
+        # Restore components before releasing the parent DESTROYING guard.
+        entries = self.applied + ([self.unconfirmed] if self.unconfirmed else [])
+        for identity, previous, intended, read, write in entries:
+            try:
+                current = read(identity)
+                if current == previous:
+                    continue
+                if previous is None or current != intended or (intended == ServiceActionTypeEnum.DESTROYING and unresolved):
+                    unresolved.append(identity)
+                    continue
+                self._persist(write, identity, previous)
+            except Exception:
+                unresolved.append(identity)
+        return unresolved
 
 
 def get_host_domain():
@@ -496,7 +499,7 @@ def set_all_service_components_failed(service_id: str) -> None:
                                      scomponent_status=status.FAILED)
 
 
-def set_service_action_type(service_id: str, action_type: str) -> None:
+def set_service_action_type(service_id: str, action_type: str) -> int:
     '''
     Set the action type of a service in CB
     
@@ -512,7 +515,7 @@ def set_service_action_type(service_id: str, action_type: str) -> None:
             "value": action_type,
         }
     }
-    cb_client.patch_entity(entity_id=service_id, upd_object=data)
+    return cb_client.patch_entity(entity_id=service_id, upd_object=data)
 
 
 def set_service_failed(service_id: str) -> None:
@@ -586,7 +589,7 @@ def can_deallocate_service(service_id: str,
     # This guard also applies to forced and otherwise idempotent DELETEs.
     # Read component states before any deletion-state mutation or early return.
     try:
-        components = get_service_status(service_id)
+        components = _delete_components(service_id)
     except Exception:
         return False, "Failed reading service component states"
 
